@@ -11,7 +11,7 @@
  */
 import type { CadMesh } from '../types.js'
 import { encodeF32B64, encodeU32B64 } from '../b64.js'
-import { runModelOp } from '../modeling/client.js'
+import { runModelOp, withWorkerLock } from '../modeling/client.js'
 import { isDcPrtDocument } from '../feature_script/dc_prt.js'
 
 /** Convert a .dcprt buffer to indexed CadMeshes by replaying its features. */
@@ -26,15 +26,17 @@ export async function parseDcprt(buffer: Buffer, fallbackName: string, timeoutMs
     throw new Error('not a DCPRT part document (missing dcprt header or features)')
   }
 
-  await runModelOp({ kind: 'reset' }, timeoutMs)
-  for (const [index, feature] of doc.features.entries()) {
-    try {
-      await runModelOp(feature, timeoutMs)
-    } catch (error) {
-      throw new Error(`DCPRT replay failed at feature ${index} (${feature.kind}): ${(error as Error).message}`)
+  const tessellated = await withWorkerLock(async () => {
+    await runModelOp({ kind: 'reset' }, timeoutMs)
+    for (const [index, feature] of doc.features.entries()) {
+      try {
+        await runModelOp(feature, timeoutMs)
+      } catch (error) {
+        throw new Error(`DCPRT replay failed at feature ${index} (${feature.kind}): ${(error as Error).message}`)
+      }
     }
-  }
-  const tessellated = await runModelOp({ kind: 'tessellate_all' }, timeoutMs)
+    return runModelOp({ kind: 'tessellate_all' }, timeoutMs)
+  })
   if (tessellated.meshes === undefined || tessellated.meshes.length === 0) {
     throw new Error('the DCPRT document replays to no bodies')
   }

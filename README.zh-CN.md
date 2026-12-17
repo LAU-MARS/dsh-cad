@@ -18,6 +18,8 @@
 在 Web UI 中提供**内嵌 3D/2D CAD 查看器**与**原生参数化建模工具族**（OCCT 内核），
 让 agent 能够"边建边看"地完成 CAD 工作。
 
+**1.0.0 新功能**　从 CAD 空间的 [20 个装配示例](#modelscope-装配示例)中选择一个机构，在右侧 CAD 面板拖动关节滑块，实时观察零件联动，松手即保存最终姿态。
+
 ## 预览
 
 一次完整的建模会话：在对话中直接搭参数化装配体——先建 120×80×8、四角 R5
@@ -100,6 +102,18 @@ patch 内容以包根目录的 `cordis.patch.yml` 随包分发，安装器经同
 - “再放两个 b1，一个转到 90 度” → `cad_assembly_insert` + `cad_assembly_move`，装配体页签实时更新
 - “给 b1 出一张 A3 工程图，导出 dxf” → `cad_drawing`（三视图 + 轴测 + 虚线隐藏线 + 尺寸标注）→ `cad_export` `.dxf`
 
+## ModelScope 装配示例
+
+在 **CAD 空间 → 示例装配** 中浏览 [Ansatz Assembly](https://www.modelscope.cn/datasets/hikane6/ansatz-assembly)。选择「导入并打开」会在当前文件夹新建可编辑的装配文档，保留建模历史、实例和约束，并在 dsh 右侧 CAD 面板中预览。双击已有文档可设为当前会话文档并打开右侧面板。
+
+在「装配体」页或 CAD 空间的装配预览里拖动滑块，模型会实时跟随。松开时只保存一次最终姿态，拖动时按 Esc 可取消。也可以输入精确值后按回车，角度用弧度，位移用毫米。「回零」恢复初始姿态。
+
+每次应用都从示例初始姿态独立求解一个驱动，其他驱动的目标会重置。目标越界、未到达或结构已修改时保留原文档。结构修改后可使用常规的 `cad_solve` 和 `cad_motion`。
+
+在对话里也可以说「导入 ModelScope 的十字轴万向节 cardan，把第一个驱动转到 1.2 弧度」。对应的工具调用为 `cad_ansatz_import({"id":"cardan"})` 和 `cad_ansatz_drive({"drive":0,"target":1.2})`。
+
+首次浏览时获取目录和缩略图，导入时仅下载选中的 `.dcprt`。文件按索引中的字节数和 SHA-256 校验，缓存于工作区的 `.dsh-cad/ansatz-assembly/`。驱动直接使用缓存文档中的约束和目录中的行程范围，首次驱动也可离线完成。在[源码仓库](https://github.com/LAU-MARS/dsh-cad)中完成构建后，运行 `node scripts/check-ansatz-assemblies.mjs` 可在临时工作区联网核对全部示例的 `tracking.json` 和 `demo.json` 并验证求解。
+
 ## 模型工具族
 
 | 工具 | 说明 |
@@ -136,7 +150,10 @@ patch 内容以包根目录的 `cordis.patch.yml` 随包分发，安装器经同
 | `cad_step_import` | STEP 结构化导入：名称/部件结构/实例位姿保留，相同几何去重为一个体被 N 实例引用 |
 | `cad_constraint` | 声明约束模型：实体（含装配实例绑定）+ 约束（distance/angle/mate/coaxial…），持久化于操作日志 |
 | `cad_solve` | Ansatz 求解并回写装配位姿；返回 DOF 剩余/残差/冗余/建议全量诊断 |
-| `cad_motion` | 运动学扫描：驱动一个约束值从 from 到 to 逐帧求解，应用末帧位姿并返回运动表 |
+| `cad_motion` | 扫描尺寸或关节并应用最后成功帧。多坐标关节可指定 `coordinate` |
+| `cad_ansatz_list` | 列出 ModelScope 示例编号、说明、自由度与驱动范围 |
+| `cad_ansatz_import` | 按示例 `id` 新建装配并绑定到当前对话 |
+| `cad_ansatz_drive` | 从初始姿态驱动当前示例。参数 `drive` 是从 0 开始的驱动序号，`target` 使用列出的单位 |
 | `cad_export` | 导出 STEP / STL / DCPRT（原生可重放零件文档）到工作区路径；`target: "assembly"` 导出装配体 STEP，`target: "drawing"` 导出工程图 SVG / DXF |
 | `cad_delete` | 删除 body |
 | `cad_docs` | 列出工作区建模文档（id / 名称 / 体数 / 更新时间，标记当前活动文档） |
@@ -197,14 +214,10 @@ cad_view(path)                        建模工具（cad_create_prim 等）
   父级 node_modules 向上查——npm/yarn 扁平安装与 pnpm 符号链接布局都能命中）→
   `<repo>/../opencascade-ts/dist`（兄弟检出）→ `vendor/` →
   `node_modules/opencascade-ts`
-- **约束求解（Ansatz）**：求解器是 npm 依赖 **`ansatz-wasm`**（wasm-bindgen
-  构建，单包 ~538KB、零依赖）——安装 dsh-cad 即自动获得，也可单独
-  `npm install ansatz-wasm` 升级；**无需 Rust 工具链、无需原生二进制、跨平台**。
-  解析顺序：npm 包（node_modules）→ `DSH_ANSATZ_WASM` 目录 → 兄弟 Ansatz 检出的
-  pkg-node。求解器以 JSON 信封契约通信，工具层错误（`unsupported_constraint` 等）
-  原样透出给 LLM。装配实例位姿（平移 + XYZ 欧拉度）与求解器 rigid3（平移 + 指数映射
-  旋转，弧度）双向映射。求解器能力按阶段推进（当前支持点到原点距离），管道契约
-  已就绪、无需随求解器成长改动
+- **约束求解（Ansatz）** 使用随插件安装的 `ansatz-wasm@0.5.0`，无需 Rust 工具链。
+  `DSH_ANSATZ_WASM` 可覆盖默认包。装配的 XYZ 欧拉角以度存储，求解器使用弧度旋转向量。
+  `cad_solve` 仅回写收敛的结果，诊断包含剩余自由度、残差、冲突和冗余。
+  关节扫描使用 `MotionSession`，支持转动、移动、螺旋和圆柱等关节以及传动关系。
 - **内核链**：建模经 **cadorange**（agent 原生 CAD 运行时；build123d 风格
   公共 API 承担 prims/曲线段轮廓（真 BSpline 插值）/放样/扫掠/旋转/布尔
   （默认同域清理）/圆角/倒角/抽壳/拔模/原生镜像/质心，官方 `cadorange/occt`

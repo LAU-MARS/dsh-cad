@@ -20,6 +20,13 @@ export interface DocMeta {
     opCount: number;
     bodyCount: number;
     sourceKind?: DocSourceKind;
+    /** Catalog id for independent motion controls. Only trusted catalog imports set this. */
+    ansatzId?: string;
+    /** Last committed slider value. Previews never change this field. */
+    ansatzDrive?: {
+        index: number;
+        target: number;
+    };
 }
 export interface DocOpsSummary {
     bodyCount: number;
@@ -68,6 +75,8 @@ export declare class DocumentRegistry {
     }, options?: {
         folderId?: string | null;
         sourceKind?: DocSourceKind;
+        ansatzId?: string;
+        ansatzDrive?: DocMeta['ansatzDrive'];
     }): Promise<{
         document: ModelDocument;
         meta: DocMeta;
@@ -110,11 +119,7 @@ export declare class DocumentRegistry {
      */
     claimLegacyFor(sessionId: string): Promise<string | null>;
     /** Update a document's meta after recorded ops (write-through). */
-    touch(docId: string, patch: {
-        opCount?: number;
-        bodyCount?: number;
-        name?: string;
-    }): Promise<void>;
+    touch(docId: string, patch: Partial<Pick<DocMeta, 'opCount' | 'bodyCount' | 'name' | 'ansatzDrive'>>): Promise<void>;
     /** Rename a document. */
     rename(id: string, name: string): Promise<DocMeta | null>;
     /**

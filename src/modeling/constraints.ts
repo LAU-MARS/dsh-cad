@@ -7,6 +7,7 @@
  * cad_motion tools.
  */
 import type { AssemblyInstance } from './client.js'
+import type { SolveParams } from 'ansatz-wasm/types/ansatz.js'
 
 export interface SolverVec3 {
   x: number
@@ -43,10 +44,15 @@ function isRefKey(key: string): key is (typeof REF_KEYS)[number] {
   return (REF_KEYS as readonly string[]).includes(key)
 }
 
+/** Transmissions refer to constraint ids, in a different namespace from bodies. */
+function isJointRef(key: string): boolean {
+  return key === 'joint_a' || key === 'joint_b'
+}
+
 /** A u32-compatible id (non-negative integer; numeric strings count). */
 function parseNumericId(raw: unknown): number | undefined {
   const value = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) : raw
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff ? value : undefined
 }
 
 /**
@@ -56,12 +62,14 @@ function parseNumericId(raw: unknown): number | undefined {
  * with a precise message — the #8 bug was `Number("iA")` → NaN → `null` in the
  * solver JSON, a cryptic Rust-side deserialization error.
  */
-export function createIdAssigner(what: string) {
+export function createIdAssigner(what: string, declarations: Array<{ id?: unknown }> = []) {
   const used = new Set<number>()
   const aliases = new Map<string, number>()
+  // A generated label must not take the id of a later numeric declaration.
+  const reserved = new Set(declarations.map(({ id }) => parseNumericId(id)))
   const free = (): number => {
     let id = 0
-    while (used.has(id)) id += 1
+    while (used.has(id) || reserved.has(id)) id += 1
     return id
   }
   const declared = (): string => [...used].sort((a, b) => a - b).join(', ')
@@ -71,7 +79,7 @@ export function createIdAssigner(what: string) {
       id = free()
     } else if (typeof raw === 'string') {
       id = parseNumericId(raw)
-      if (id === undefined) {
+      if (id === undefined && !/^-?\d+$/.test(raw)) {
         const existing = aliases.get(raw)
         if (existing !== undefined) throw new Error(`${where}: duplicate ${what} id "${raw}"`)
         id = free()
@@ -85,11 +93,11 @@ export function createIdAssigner(what: string) {
     used.add(id)
     return id
   }
-  /** Resolve a constraint's entity ref: numeric ids validate, labels map through the alias table. */
+  /** Numeric ids validate directly, labels map through the alias table. */
   const ref = (raw: unknown, where: string): number => {
     const id = typeof raw === 'string' ? parseNumericId(raw) ?? aliases.get(raw) : parseNumericId(raw)
-    if (id === undefined) throw new Error(`${where}: entity ref must be a non-negative integer or a declared label, got ${JSON.stringify(raw) ?? String(raw)} (declared: ${declared()})`)
-    if (!used.has(id)) throw new Error(`${where}: unknown entity id ${id} (declared: ${declared()})`)
+    if (id === undefined) throw new Error(`${where}: ${what} ref must be a non-negative integer or a declared label, got ${JSON.stringify(raw) ?? String(raw)} (declared: ${declared()})`)
+    if (!used.has(id)) throw new Error(`${where}: unknown ${what} id ${id} (declared: ${declared()})`)
     return id
   }
   return { claim, ref }
@@ -104,21 +112,29 @@ export function normalizeConstraintModel(
   entitiesRaw: Array<Record<string, unknown>>,
   constraintsRaw: Array<Record<string, unknown>>,
 ): ConstraintModel {
-  const entityIds = createIdAssigner('entity')
+  const entityIds = createIdAssigner('entity', entitiesRaw)
   const entities: ConstraintEntity[] = entitiesRaw.map((entity, index) => ({
     id: entityIds.claim(entity.id, `entities[${index}]`),
     ...(typeof entity.instance === 'string' ? { instance: entity.instance } : {}),
     ...(typeof entity.geometry === 'object' && entity.geometry !== null ? { geometry: entity.geometry as Record<string, unknown> } : {}),
   }))
-  const constraintIds = createIdAssigner('constraint')
+  const constraintIds = createIdAssigner('constraint', constraintsRaw)
+  // Declare every joint first: a transmission can precede either of its joints.
+  const ids = constraintsRaw.map((constraint, index) => constraintIds.claim(constraint.id, `constraints[${index}]`))
   const constraints: ConstraintEntry[] = constraintsRaw.map((constraint, index) => {
-    const { id, type, label, ...params } = constraint
-    const kind: Record<string, unknown> = { type: String(type) }
-    for (const [key, value] of Object.entries(params)) {
-      kind[key] = isRefKey(key) && value !== null && value !== undefined ? entityIds.ref(value, `constraints[${index}].${key}`) : value
+    // Accept both the original flat tool arguments and Ansatz's native .dcprt entries.
+    const { id: _id, label, kind: native, ...flat } = constraint
+    const source = (native ?? flat) as Record<string, unknown>
+    if (typeof source.type !== 'string') throw new Error(`constraints[${index}]: missing constraint type`)
+    const kind = { ...source }
+    for (const [key, value] of Object.entries(source)) {
+      if (value === null || value === undefined) continue
+      const where = `constraints[${index}].${key}`
+      if (isRefKey(key)) kind[key] = entityIds.ref(value, where)
+      if (isJointRef(key)) kind[key] = constraintIds.ref(value, where)
     }
     return {
-      id: constraintIds.claim(id, `constraints[${index}]`),
+      id: ids[index]!,
       kind,
       ...(typeof label === 'string' ? { label } : {}),
     }
@@ -130,6 +146,7 @@ export function normalizeConstraintModel(
 export interface ConstraintModel {
   entities: ConstraintEntity[]
   constraints: ConstraintEntry[]
+  params?: SolveParams
 }
 
 // ── Euler degrees ↔ axis-angle radians (via quaternion, XYZ order) ───────────
@@ -156,6 +173,12 @@ function quaternionToEuler(qw: number, qx: number, qy: number, qz: number): [num
   // rz = atan2(−m01, m00). ry is gimbal-limited to ±90°; rx/rz span ±180°.
   const rx = Math.atan2(2 * (qw * qx - qy * qz), 1 - 2 * (qx * qx + qy * qy)) / DEG
   const s2 = Math.min(1, Math.max(-1, 2 * (qw * qy + qx * qz)))
+  if (1 - Math.abs(s2) < Number.EPSILON * 4) {
+    // At ±90° the two outer angles describe the same axis. Preserve their
+    // combined rotation instead of evaluating two indeterminate atan2(0,0)s.
+    const combined = Math.atan2(2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz))
+    return [Math.sign(s2) * combined / DEG, Math.sign(s2) * 90, 0]
+  }
   const ry = Math.asin(s2) / DEG
   const rz = Math.atan2(2 * (qw * qz - qx * qy), 1 - 2 * (qy * qy + qz * qz)) / DEG
   return [rx, ry, rz]
@@ -165,10 +188,11 @@ function quaternionToEuler(qw: number, qx: number, qy: number, qz: number): [num
 export function instanceToRigid3(instance: AssemblyInstance): Rigid3Pose {
   const [rx, ry, rz] = instance.rotate
   const [qx, qy, qz, qw] = eulerToQuaternion(rx, ry, rz)
-  const angle = 2 * Math.acos(Math.min(1, Math.max(-1, qw)))
+  const s = Math.hypot(qx, qy, qz)
   let vector: [number, number, number] = [0, 0, 0]
-  if (angle > 1e-9) {
-    const s = Math.sin(angle / 2)
+  if (s > 0) {
+    // atan2 preserves small angles even when qw rounds to ±1.
+    const angle = 2 * Math.atan2(s, Math.abs(qw)) * (qw < 0 ? -1 : 1)
     vector = [(qx / s) * angle, (qy / s) * angle, (qz / s) * angle]
   }
   return {
@@ -201,7 +225,7 @@ export function rigid3ToInstance(pose: Rigid3Pose): { translate: [number, number
 export function buildSolverModel(
   model: ConstraintModel,
   instances: AssemblyInstance[],
-): { entities: Array<{ id: number; geometry: Record<string, unknown> }>; constraints: ConstraintEntry[] } {
+): { entities: Array<{ id: number; geometry: Record<string, unknown> }>; constraints: ConstraintEntry[]; params?: SolveParams } {
   validatePersistedModel(model)
   const byInstance = new Map(instances.map((instance) => [instance.instanceId, instance]))
   const entities = model.entities.map((entity) => {
@@ -213,7 +237,7 @@ export function buildSolverModel(
     if (entity.geometry === undefined) throw new Error(`constraint entity ${entity.id} has neither an instance binding nor literal geometry`)
     return { id: entity.id, geometry: entity.geometry }
   })
-  return { entities, constraints: model.constraints }
+  return { entities, constraints: model.constraints, ...(model.params ? { params: model.params } : {}) }
 }
 
 /**
@@ -234,7 +258,7 @@ function validatePersistedModel(model: ConstraintModel): void {
       throw new Error(`constraint ${constraint.id} has an invalid id (${String(constraint.id)})${redo}`)
     }
     for (const [key, value] of Object.entries(constraint.kind)) {
-      if (isRefKey(key) && value !== null && parseNumericId(value) === undefined) {
+      if ((isRefKey(key) || isJointRef(key)) && value !== null && parseNumericId(value) === undefined) {
         throw new Error(`constraint ${constraint.id} ${String(constraint.kind.type)} has a non-numeric ${key} ref (${String(value)})${redo}`)
       }
     }

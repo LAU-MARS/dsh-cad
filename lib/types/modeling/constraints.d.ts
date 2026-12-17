@@ -7,6 +7,7 @@
  * cad_motion tools.
  */
 import type { AssemblyInstance } from './client.js';
+import type { SolveParams } from 'ansatz-wasm/types/ansatz.js';
 export interface SolverVec3 {
     x: number;
     y: number;
@@ -40,7 +41,9 @@ export interface ConstraintEntry {
  * with a precise message — the #8 bug was `Number("iA")` → NaN → `null` in the
  * solver JSON, a cryptic Rust-side deserialization error.
  */
-export declare function createIdAssigner(what: string): {
+export declare function createIdAssigner(what: string, declarations?: Array<{
+    id?: unknown;
+}>): {
     claim: (raw: unknown, where: string) => number;
     ref: (raw: unknown, where: string) => number;
 };
@@ -54,6 +57,7 @@ export declare function normalizeConstraintModel(entitiesRaw: Array<Record<strin
 export interface ConstraintModel {
     entities: ConstraintEntity[];
     constraints: ConstraintEntry[];
+    params?: SolveParams;
 }
 /** Instance placement → solver rigid3 pose. */
 export declare function instanceToRigid3(instance: AssemblyInstance): Rigid3Pose;
@@ -69,6 +73,7 @@ export declare function buildSolverModel(model: ConstraintModel, instances: Asse
         geometry: Record<string, unknown>;
     }>;
     constraints: ConstraintEntry[];
+    params?: SolveParams;
 };
 /** Extract solved rigid3 poses keyed by entity id (absent for 2D geometry). */
 export declare function solvedRigid3s(reportEntities: Array<{

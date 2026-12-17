@@ -6,9 +6,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { runModelOp } from '../src/modeling/client.js'
-import { ansatzAvailable, resolveAnsatzWasmDir, solveModel } from '../src/modeling/ansatz-bridge.js'
+import { ansatzAvailable, createMotionSession, resolveAnsatzWasmDir, solveModel } from '../src/modeling/ansatz-bridge.js'
 import { buildSolverModel, createIdAssigner, instanceToRigid3, normalizeConstraintModel, rigid3ToInstance } from '../src/modeling/constraints.js'
 import type { AssemblyInstance } from '../src/modeling/client.js'
 
@@ -33,11 +32,11 @@ describe('ansatz bridge', () => {
       entities: [{ id: 0, geometry: { type: 'point2', x: 0, y: 0 } }],
       constraints: [{ id: 0, kind: { type: 'distance', a: 0, b: null, value: 10 } }],
     })
-    expect(report.outcome).toBe('underconstrained')
+    expect(report.outcome).toBe('converged')
     const solved = report.entities[0]!.geometry as { x: number; y: number }
     expect(solved.x).toBeCloseTo(10, 6)
     expect(solved.y).toBeCloseTo(0, 6)
-    const diagnostics = report.diagnostics as { dof_remaining: number; dof_total: number; suggestions: unknown[] }
+    const diagnostics = report.diagnostics
     expect(diagnostics.dof_remaining).toBe(1)
     expect(diagnostics.dof_total).toBe(2)
     expect(diagnostics.suggestions.length).toBeGreaterThan(0)
@@ -52,6 +51,27 @@ describe('ansatz bridge', () => {
       ],
       constraints: [{ id: 0, kind: { type: 'distance', a: 0, b: 1, value: 10 } }],
     })).rejects.toThrow(/unsupported_constraint/)
+  })
+
+  it('tracks helical turns and distinguishes a stopped target from a converged pose', () => {
+    const axis = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: 1 } }
+    const model = buildSolverModel({
+      entities: [{ id: 1, instance: 'a1' }, { id: 2, instance: 'a2' }],
+      constraints: [
+        { id: 9001, kind: { type: 'fixed', a: 1 } },
+        { id: 1, kind: { type: 'helical', a: 1, b: 2, a_axis: axis, b_axis: axis, lead: 3 } },
+      ],
+    }, [instance('a1', [0, 0, 0], [0, 0, 0]), instance('a2', [0, 0, 0], [0, 0, 0])])
+    const session = createMotionSession({ model, limits: [{ joint_id: 1, coordinate: 'slide', min: 0, max: 7 }] })
+    try {
+      const turn = session.driveCoordinate(1, 'rotation', 4 * Math.PI)
+      expect(turn).toMatchObject({ ok: true, result: { reached: true, report: { outcome: 'converged' } } })
+      expect(session.coordinateValue(1, 'slide').result).toBeCloseTo(6, 8)
+      const stopped = session.driveCoordinate(1, 'slide', 10)
+      expect(stopped).toMatchObject({ ok: true, result: { reached: false, stopped: 'joint_limit', report: { outcome: 'converged' } } })
+    } finally {
+      session.free()
+    }
   })
 })
 
@@ -84,6 +104,8 @@ describe('pose conversions (Euler degrees ↔ axis-angle radians)', () => {
     roundTrip([0, 0, 90])
     roundTrip([90, 0, 0])
     roundTrip([0, 90, 0])
+    roundTrip([25, 90, 45])
+    roundTrip([-30, -90, 70])
     roundTrip([30, 45, 60])
     roundTrip([-120, 0, 200])
   })
@@ -125,7 +147,8 @@ describe('constraint-model id normalization (issue #8)', () => {
     expect(model.entities[0]!.id).toBe(0)
     const solverInput = buildSolverModel(model, [instance('a3', [0, 0, 0], [0, 0, 0])])
     const report = await solveModel(solverInput)
-    expect(report.outcome).toBe('underconstrained')
+    expect(report.outcome).toBe('converged')
+    expect(report.diagnostics.dof_remaining).toBe(6)
   })
 
   it('resolves constraint refs through the alias table and accepts numeric strings', () => {
@@ -147,6 +170,21 @@ describe('constraint-model id normalization (issue #8)', () => {
     expect(() => normalizeConstraintModel([{ id: 'iA' }, { id: 'iA' }], [])).toThrow(/duplicate entity id "iA"/)
     expect(() => normalizeConstraintModel([{ id: 0 }], [{ type: 'distance', a: 'zz', b: null, value: 5 }])).toThrow(/declared label, got "zz"/)
     expect(() => normalizeConstraintModel([{ id: 0 }], [{ type: 'distance', a: 7, b: null, value: 5 }])).toThrow(/unknown entity id 7/)
+    expect(() => normalizeConstraintModel([{ id: 2 ** 32 }], [])).toThrow(/entity id/)
+    expect(() => normalizeConstraintModel([], [{ type: 'transmission', joint_a: 45 }])).toThrow(/unknown constraint id 45/)
+  })
+
+  it('resolves forward transmission links in the constraint namespace, including native nested entries', () => {
+    const model = normalizeConstraintModel(
+      [{ id: 'base' }, { id: 'body' }],
+      [
+        { id: 'mesh', type: 'transmission', joint_a: 'pinion', joint_b: '0', ratio: -0.5 },
+        { id: 'pinion', kind: { type: 'revolute', a: 'base', b: 'body' } },
+        { id: 0, type: 'revolute', a: 'base', b: 'body' },
+      ],
+    )
+    expect(model.constraints[0]).toEqual({ id: 1, kind: { type: 'transmission', joint_a: 2, joint_b: 0, ratio: -0.5 } })
+    expect(model.constraints[1]).toEqual({ id: 2, kind: { type: 'revolute', a: 0, b: 1 } })
   })
 
   it('createIdAssigner auto-fills missing ids around taken integers', () => {
@@ -184,9 +222,7 @@ describe('worker ops: constraints + assembly_list', () => {
         constraints: [{ id: 0, kind: { type: 'distance', a: 0, b: null, value: 10 } }],
       },
     })
-    expect(stored.stored).toBe(true)
-    expect(stored.entities).toBe(1)
-    expect(stored.constraints).toBe(1)
+    expect(stored).toMatchObject({ stored: true, entities: 1, constraints: 1 })
   })
 
   it('assembly_list returns every placed instance', async () => {

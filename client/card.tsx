@@ -30,7 +30,7 @@ export function CadCard({ block }: CadCardProps): JSX.Element {
   const meta = running ? undefined : (readMeta(block) ?? undefined)
   const { scene, error } = useScene(meta?.sceneUrl)
 
-  if (meta !== undefined) rememberLatest(meta)
+  React.useEffect(() => { if (meta) rememberLatest(meta) }, [meta])
 
   if (meta === undefined) {
     // Running state or a result without our metadata: show a quiet placeholder.
@@ -63,7 +63,7 @@ export function CadCallRow({ block }: CadCardProps): JSX.Element {
   const running = block.kind === 'tool-call'
   const meta = running ? undefined : (readMeta(block) ?? undefined)
 
-  if (meta !== undefined) rememberLatest(meta)
+  React.useEffect(() => { if (meta) rememberLatest(meta) }, [meta])
 
   if (meta === undefined) {
     return <div style={styles.placeholder}>{running ? 'Converting CAD…' : 'CAD result'}</div>
@@ -78,13 +78,14 @@ export function CadCallRow({ block }: CadCardProps): JSX.Element {
 }
 
 function statsLine(meta: CadViewMeta): string {
+  if (!meta.stats) return ''
   if (meta.kind === '3d') {
     const parts: string[] = []
     if (meta.stats.meshes !== undefined) parts.push(`${meta.stats.meshes} part${meta.stats.meshes === 1 ? '' : 's'}`)
-    if (meta.stats.triangles !== undefined) parts.push(`${meta.stats.triangles.toLocaleString()} triangles`)
+    if (typeof meta.stats.triangles === 'number') parts.push(`${meta.stats.triangles.toLocaleString()} triangles`)
     return parts.join(' · ')
   }
-  if (meta.stats.entities !== undefined) return `${meta.stats.entities.toLocaleString()} entities`
+  if (typeof meta.stats.entities === 'number') return `${meta.stats.entities.toLocaleString()} entities`
   return ''
 }
 

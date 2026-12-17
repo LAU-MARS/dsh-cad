@@ -19,6 +19,9 @@ an **embedded 3D/2D CAD viewer** plus a **native parametric modeling tool family
 (OCCT kernel) in the Web UI, letting the agent build and inspect CAD geometry
 step by step — "model while you watch".
 
+**New in 1.0.0** — Explore [20 assembly examples](#modelscope-assembly-examples) in CAD Space. Drag a joint
+slider to see the mechanism move in the right CAD panel. Release it to save the final pose.
+
 ## Preview
 
 A full modeling session, end to end: the agent builds a parametric assembly
@@ -106,6 +109,25 @@ Set `DEEPSEEK_API_KEY` and you are ready — for example:
 - “add two more b1, one rotated 90 degrees” → `cad_assembly_insert` + `cad_assembly_move`, the Assembly tab updates live
 - “make an A3 drawing of b1 and export dxf” → `cad_drawing` (three views + iso + dashed hidden lines + dimensions) → `cad_export` `.dxf`
 
+## ModelScope assembly examples
+
+Open **CAD 空间 → 示例装配** to browse [Ansatz Assembly](https://www.modelscope.cn/datasets/hikane6/ansatz-assembly).
+**导入并打开** creates an editable document with its feature history, instances and constraints, then previews it
+in the right CAD panel. Double-click an existing document to make it active in the chat and open the same panel.
+Drag a slider in the assembly tab or CAD Space preview to move the mechanism in real time. Release to save the
+final pose once, or press Esc during the drag to cancel. For an exact target, type radians or millimetres and
+press Enter. Use **回零** to reset.
+Each command solves one independent drive from the initial pose and resets other targets. Out-of-range or unreachable
+targets leave the document unchanged. After structural edits, use `cad_solve` and `cad_motion` on the edited model.
+
+In chat, try `cad_ansatz_import({"id":"cardan"})` followed by `cad_ansatz_drive({"drive":0,"target":1.2})`.
+The gallery fetches the catalog and thumbnails on demand. Import needs only the selected `.dcprt`.
+Files are checked against the indexed size and SHA-256 and cached under `.dsh-cad/ansatz-assembly/`.
+Drives use the cached native document and catalog limits locally, even on the first move.
+To compare these inputs with the published `tracking.json` and `demo.json` for every example, run
+`node scripts/check-ansatz-assemblies.mjs` from a built [source checkout](https://github.com/LAU-MARS/dsh-cad).
+This network check uses a temporary workspace.
+
 ## Modeling Tool Family
 
 | Tool | Description |
@@ -142,7 +164,10 @@ Set `DEEPSEEK_API_KEY` and you are ready — for example:
 | `cad_step_import` | Structured STEP import: names, part structure and placements survive; identical geometry dedupes into one body referenced by N instances |
 | `cad_constraint` | Declare the constraint model: entities (assembly-instance bindings) + constraints (distance/angle/mate/coaxial…), persisted in the op log |
 | `cad_solve` | Solve with Ansatz and write poses back; returns DOF/residual/redundancy/suggestion diagnostics |
-| `cad_motion` | Kinematic sweep: drive one constraint value from `from` to `to`, solve frame by frame, apply the last pose, return the motion table |
+| `cad_motion` | Sweep a dimension or joint, optionally specifying a named `coordinate`, and apply the last successful pose |
+| `cad_ansatz_list` | List ModelScope example ids, descriptions, degrees of freedom and drive ranges |
+| `cad_ansatz_import` | Import an example by `id` into a new document and bind it to this session |
+| `cad_ansatz_drive` | Apply a `target` to the active example using the zero-based `drive` index and the listed units |
 | `cad_export` | Export STEP / STL / DCPRT (the native replayable part document) to a workspace path; `target: "assembly"` writes the assembly STEP, `target: "drawing"` writes the sheet as SVG / DXF |
 | `cad_delete` | Delete a body |
 | `cad_docs` | List the workspace's modeling documents (id / name / bodies / updated, active marked) |
@@ -209,18 +234,11 @@ cad_view(path)                        modeling tools (cad_create_prim, …)
   `occt.ts` dependency (walks up every parent node_modules — npm/yarn flat and
   pnpm symlink layouts all hit) → `<repo>/../opencascade-ts/dist` (sibling
   checkout) → `vendor/` → `node_modules/opencascade-ts`
-- **Constraint solving (Ansatz)**: the solver is the npm dependency
-  **`ansatz-wasm`** (a wasm-bindgen build, single package ~538KB, zero deps) —
-  installing dsh-cad pulls it automatically, and `npm install ansatz-wasm` alone
-  upgrades it. **No Rust toolchain, no native binary, platform independent.**
-  Resolution: the npm package (node_modules) → a `DSH_ANSATZ_WASM` directory → a
-  sibling Ansatz checkout's pkg-node. The solver speaks one JSON envelope
-  contract, with tool-layer errors (e.g. `unsupported_constraint`) surfaced
-  verbatim for the LLM. Assembly placements (translate + XYZ Euler
-  degrees) map bidirectionally to the solver's rigid3 poses (translate +
-  exponential-map rotation, radians). Solver capability is staged
-  (point-distance-to-origin today) — the plumbing contract is finished and needs
-  no changes as it grows
+- **Constraint solving** uses the bundled dependency `ansatz-wasm@0.5.0`. The optional
+  `DSH_ANSATZ_WASM` directory overrides it. Assembly XYZ Euler angles in degrees
+  map to solver rotation vectors in radians. `cad_solve` writes only converged poses
+  and reports remaining DOF, residuals, conflicts and redundancy. Joint sweeps use
+  `MotionSession` with support for revolute, prismatic, helical and cylindrical joints and transmissions.
 - **Kernel chain**: modeling goes through **cadorange** (agent-native CAD
   runtime; public build123d-style API for prims/curve-segment profiles (TRUE
   B-spline interpolation)/loft/sweep/revolve/booleans (cleaned by default)/

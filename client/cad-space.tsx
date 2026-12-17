@@ -16,8 +16,13 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { JSX } from 'react'
-import { Viewport } from './viewport.js'
+import { useScene, Viewport } from './viewport.js'
+import { sceneVersion } from './doc-revision.js'
+import type { DrivePose } from './drive-preview.js'
 import { cadCanvasBackground, useCadTheme } from './theme.js'
+import { AnsatzDrive, AnsatzGallery, ansatzStyles, useAnsatzCatalog } from './ansatz-examples.js'
+import type { DriveResult } from './ansatz-examples.js'
+import { openCadPane } from './open-cad-pane.js'
 
 /** The registry id of the sidebar row AND the `main` keyed entry. */
 export const CAD_SPACE_PANEL_ID = 'cad-space'
@@ -41,6 +46,8 @@ export interface SpaceDoc {
   updatedAt: string
   opCount: number
   sourceKind?: 'model' | 'step' | 'dcprt'
+  ansatzId?: string
+  ansatzDrive?: { index: number; target: number }
   bodyCount: number
   instanceCount: number
   sketchCount: number
@@ -55,6 +62,7 @@ export interface SpaceDoc {
 }
 
 export interface SpaceSnapshot {
+  workspaceRoot?: string
   folders: SpaceFolder[]
   docs: SpaceDoc[]
   sessionBindings: Record<string, string>
@@ -72,17 +80,31 @@ let snapshotState: SpaceSnapshot | null = null
 const snapshotListeners = new Set<() => void>()
 let snapshotInflight: Promise<void> | null = null
 let snapshotTimer: ReturnType<typeof setInterval> | null = null
+let snapshotRevision = 0
+
+export function spaceWorkspaceRoot(): string | undefined {
+  return snapshotState?.workspaceRoot
+}
+
+/** A pane's navigation holds its initial document. When the assembly tab
+ * remounts, prefer the last successful drive over that original selection. */
+export function latestSpaceDoc(id: string): SpaceDoc | undefined {
+  return snapshotState?.docs.find(doc => doc.id === id)
+}
 
 function emitSnapshot(): void {
   for (const listener of [...snapshotListeners]) listener()
 }
 
 async function fetchSnapshot(): Promise<void> {
+  const revision = snapshotRevision
   try {
     const response = await fetch('/dsh-cad/space/snapshot', { cache: 'no-store' })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const payload = (await response.json()) as SpaceSnapshot
+    if (revision !== snapshotRevision) return
     snapshotState = {
+      workspaceRoot: payload.workspaceRoot,
       folders: payload.folders ?? [],
       docs: payload.docs ?? [],
       sessionBindings: payload.sessionBindings ?? {},
@@ -129,7 +151,7 @@ function useSpaceSnapshot(): SpaceSnapshot | null {
 
 // ── API helpers ──────────────────────────────────────────────────────────────
 
-async function postSpace(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function postSpace<T = Record<string, unknown>>(path: string, body: Record<string, unknown>): Promise<T> {
   const response = await fetch(`/dsh-cad/space/${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -137,8 +159,22 @@ async function postSpace(path: string, body: Record<string, unknown>): Promise<R
   })
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>
   if (!response.ok) throw new Error(typeof payload.error === 'string' ? payload.error : `HTTP ${response.status}`)
-  await refreshSpaceSnapshot()
-  return payload
+  // A drive response already contains the updated document. Avoid scanning
+  // every file in the workspace on each slider release.
+  if (path !== 'ansatz/drive') await refreshSpaceSnapshot()
+  return payload as T
+}
+
+/** A poll started before the mutation can still be in flight. Use the returned
+ *  document immediately, including its versioned assembly scene URL. */
+export async function postExample<T extends { doc: SpaceDoc }>(action: 'import' | 'drive', body: Record<string, unknown>): Promise<T> {
+  const result = await postSpace<T>(`ansatz/${action}`, body)
+  if (!result.doc?.id) throw new Error('未收到装配文档信息')
+  snapshotRevision++
+  const current = snapshotState ?? { folders: [], docs: [], sessionBindings: {} }
+  snapshotState = { ...current, docs: [result.doc, ...current.docs.filter((doc) => doc.id !== result.doc.id)] }
+  emitSnapshot()
+  return result
 }
 
 /** Import a file: base64 JSON envelope (same-origin, no multipart parser). */
@@ -1125,54 +1161,6 @@ const styles: Record<string, React.CSSProperties> = {
   },
 }
 
-// ── cross-component request bus (right-pane preview + drawer selection) ──────
-
-export interface SpaceOpenRequest {
-  docId: string
-  sceneUrl?: string
-  name: string
-}
-
-let openRequest: SpaceOpenRequest | null = null
-const openRequestListeners = new Set<() => void>()
-
-function emitOpenRequest(): void {
-  for (const listener of [...openRequestListeners]) listener()
-}
-
-/** Ask the right CAD pane to preview a document (праview bar in the Part tab). */
-export function requestCadPanePreview(request: SpaceOpenRequest): void {
-  openRequest = request
-  emitOpenRequest()
-}
-
-function consumeCadPanePreview(): SpaceOpenRequest | null {
-  return openRequest
-}
-
-/** Subscribe (and take) the latest pane-preview request. */
-export function subscribeCadPanePreview(listener: () => void): () => void {
-  openRequestListeners.add(listener)
-  return () => {
-    openRequestListeners.delete(listener)
-  }
-}
-
-function useCadPanePreviewRequest(): SpaceOpenRequest | null {
-  const getSnapshot = useCallback((): SpaceOpenRequest | null => consumeCadPanePreview(), [])
-  return useSyncExternalStore(subscribeCadPanePreview, getSnapshot, getSnapshot)
-}
-
-// ── host service faces ───────────────────────────────────────────────────────
-
-interface LayoutLike {
-  selectPanel?: (panelId: string | null) => void
-}
-
-interface UiWorkspaceLike {
-  startSession?: () => void
-}
-
 export interface CadSpacePageProps {
   ctx?: {
     get?: (name: string) => unknown
@@ -1223,6 +1211,7 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
   const [busy, setBusy] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [examplesOpen, setExamplesOpen] = useState(false)
 
   const notify = useCallback((message: string): void => {
     setToast(message)
@@ -1284,6 +1273,24 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
     () => docs.find((doc) => doc.id === selectedId) ?? null,
     [docs, selectedId],
   )
+  const catalog = useAnsatzCatalog(examplesOpen || selectedDoc?.ansatzId !== undefined, !examplesOpen)
+  const importExample = async (id: string): Promise<void> => {
+    const { doc } = await postExample('import', { id, folderId: folderId ?? undefined })
+    setSearch('')
+    setFilter('all')
+    setFolderId(doc.folderId ?? null)
+    setChecked(new Set())
+    // Import is already committed. Keep the local preview available if the
+    // host cannot open a right pane, without offering to import a duplicate.
+    setExamplesOpen(false)
+    try {
+      await openCadPane(doc)
+      setSelectedId(null)
+    } catch (error) {
+      setSelectedId(doc.id)
+      notify(`已导入「${doc.name}」，右侧 CAD 面板打开失败。${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   const counts = useMemo(() => {
     const result = { part: 0, assembly: 0, drawing: 0 }
@@ -1348,7 +1355,7 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
       } else if (dialog === 'delete-doc' && dialogTarget !== null) {
         await postSpace('docs/delete', { ids: [dialogTarget.id] })
         if (selectedId === dialogTarget.id) setSelectedId(null)
-      } else if (dialog === 'delete-folder' && dialogTarget !== null) {
+      } else if (dialog === 'delete-folder' && dialogTarget !== null && 'parentId' in dialogTarget) {
         await postSpace('folders/delete', { id: dialogTarget.id, mode: 'cascade' })
         if (folderId === dialogTarget.id) setFolderId(dialogTarget.parentId ?? null)
       }
@@ -1359,42 +1366,16 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
     }
   }, [dialog, busy, runAction, dialogText, folderId, dialogTarget, selectedId])
 
-  const activateInSession = useCallback(async (doc: SpaceDoc): Promise<void> => {
-    const response = await fetch('/dsh-cad/space/activate', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: doc.id, sessionId: sessionId ?? '_default' }),
-    })
-    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>
-    if (!response.ok) throw new Error(typeof payload.error === 'string' ? payload.error : `HTTP ${response.status}`)
-    await refreshSpaceSnapshot()
-  }, [sessionId])
-
   const openInConversation = useCallback(async (doc: SpaceDoc): Promise<void> => {
-    const ok = await runAction(() => activateInSession(doc), `已将「${doc.name}」设为当前会话文档`)
-    if (!ok) return
-    if (sessionId === null) {
-      const workspace = props.ctx?.get?.('uiWorkspace') as UiWorkspaceLike | undefined
-      workspace?.startSession?.()
-    }
-    const layout = props.ctx?.get?.('layout') as LayoutLike | undefined
-    try {
-      layout?.selectPanel?.(null)
-    } catch {
-      /* a host without layout keeps the drive open */
-    }
-  }, [activateInSession, runAction, sessionId, props.ctx])
+    await runAction(async () => {
+      await openCadPane(doc, { activate: true })
+      await refreshSpaceSnapshot()
+    })
+  }, [runAction])
 
   const openInCadPane = useCallback(async (doc: SpaceDoc): Promise<void> => {
-    await runAction(() => activateInSession(doc))
-    requestCadPanePreview({ docId: doc.id, name: doc.name, sceneUrl: doc.partSceneUrl })
-    const layout = props.ctx?.get?.('layout') as LayoutLike | undefined
-    try {
-      layout?.selectPanel?.(null)
-    } catch {
-      /* host without layout keeps the drive open */
-    }
-  }, [activateInSession, runAction, props.ctx])
+    await runAction(() => openCadPane(doc))
+  }, [runAction])
 
   const exportDoc = useCallback((doc: SpaceDoc, format: 'dcprt' | 'step' | 'stl' | 'svg' | 'dxf'): void => {
     downloadDoc(doc, format)
@@ -1662,7 +1643,11 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
   }
 
   return (
-    <div style={styles.page} data-cad-space="">
+    <div
+      style={selectedDoc?.ansatzId ? { ...styles.page, container: 'cad-example / inline-size', position: 'relative' } : styles.page}
+      data-cad-space=""
+    >
+      {(examplesOpen || selectedDoc?.ansatzId) && <style>{ansatzStyles}</style>}
       <aside style={styles.rail}>
         <div style={styles.railTitle}>
           <CadSpaceGlyph size={17} />
@@ -1693,6 +1678,10 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
           }}
         >
           ⬆ 导入 CAD 文件
+        </button>
+        <button type="button" style={styles.railAction} aria-haspopup="dialog" onClick={() => setExamplesOpen(true)}>
+          <AssemblyGlyph /> 示例装配
+          <span style={styles.railCount}>Ansatz</span>
         </button>
         {railRow('all', '全部文件', docs.length)}
         {railRow('part', '零件', counts.part)}
@@ -1817,6 +1806,11 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
                   ? '试试其他关键词，或切换到其他文件夹。'
                   : '在对话中让 AI 建模，或在左栏导入 .dcprt / .step / .stl 文件，也可以直接把文件拖进来。'}
               </div>
+              {search === '' && (filter === 'all' || filter === 'assembly') && (
+                <button type="button" style={styles.headerButton} aria-haspopup="dialog" onClick={() => setExamplesOpen(true)}>
+                  <AssemblyGlyph /> 浏览示例装配
+                </button>
+              )}
             </div>
           ) : view === 'grid' ? (
             <>
@@ -1911,13 +1905,24 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
 
       {selectedDoc !== null ? (
         <DetailDrawer
+          key={selectedDoc.id}
           doc={selectedDoc}
+          catalog={catalog}
           onClose={() => setSelectedId(null)}
           onOpenConversation={openInConversation}
           onOpenCadPane={openInCadPane}
           notify={notify}
         />
       ) : null}
+
+      {examplesOpen && (
+        <AnsatzGallery
+          catalog={catalog}
+          folder={breadcrumb.map((folder) => folder.name).join(' / ') || '根目录'}
+          onImport={importExample}
+          onClose={() => setExamplesOpen(false)}
+        />
+      )}
 
       {menu !== null ? (
         <div
@@ -1985,84 +1990,22 @@ export function CadSpacePage(props: CadSpacePageProps): JSX.Element {
 
 interface DetailDrawerProps {
   doc: SpaceDoc
+  catalog: ReturnType<typeof useAnsatzCatalog>
   onClose(): void
   onOpenConversation(doc: SpaceDoc): Promise<void>
   onOpenCadPane(doc: SpaceDoc): Promise<void>
   notify(message: string): void
 }
 
-/** Minimal scene fetcher (mirrors viewport.tsx's useScene + binary decode). */
-function useScene(sceneUrl: string | undefined): { scene: Parameters<typeof Viewport>[0]['scene'] & (object | null); error: string | null } {
-  const [scene, setScene] = useState<Parameters<typeof Viewport>[0]['scene'] & (object | null)>(null)
-  const [error, setError] = useState<string | null>(null)
-  useEffect(() => {
-    if (sceneUrl === undefined) {
-      setScene(null)
-      setError(null)
-      return
-    }
-    let cancelled = false
-    setError(null)
-    const isBinary = sceneUrl.includes('/dsh-cad/bin/')
-    fetch(sceneUrl)
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`scene fetch failed: HTTP ${response.status}`)
-        if (isBinary) {
-          const buffer = await response.arrayBuffer()
-          const view = new DataView(buffer)
-          const magic = view.getUint32(0, true)
-          if (magic !== 0x31424344) throw new Error('bad scene magic')
-          const headerLength = view.getUint32(4, true)
-          const headerText = new TextDecoder().decode(new Uint8Array(buffer, 8, headerLength)).replace(/\u0000+$/, '')
-          const header = JSON.parse(headerText) as {
-            meshes: Array<{ name: string; color?: number; mode?: 'wire' | 'fill' | 'points'; vertexCount: number; triangleCount: number; posOffset: number; posBytes: number; nrmOffset?: number; nrmBytes?: number; idxOffset: number; idxBytes: number }>
-            bounds: { min: [number, number, number]; max: [number, number, number] }
-            units: string
-          }
-          const payloadStart = 8 + headerLength
-          const meshes = header.meshes.map((desc) => ({
-            name: desc.name,
-            ...(desc.color === undefined ? {} : { color: desc.color }),
-            ...(desc.mode === undefined ? {} : { mode: desc.mode }),
-            positions: new Float32Array(buffer, payloadStart + desc.posOffset, desc.posBytes / 4),
-            ...(desc.nrmOffset === undefined ? {} : { normals: new Float32Array(buffer, payloadStart + desc.nrmOffset, (desc.nrmBytes ?? 0) / 4) }),
-            indices: new Uint32Array(buffer, payloadStart + desc.idxOffset, desc.idxBytes / 4),
-            vertexCount: desc.vertexCount,
-            triangleCount: desc.triangleCount,
-          }))
-          return {
-            kind: '3d',
-            format: 'model',
-            meshes,
-            bounds: {
-              min: { x: header.bounds.min[0], y: header.bounds.min[1], z: header.bounds.min[2] },
-              max: { x: header.bounds.max[0], y: header.bounds.max[1], z: header.bounds.max[2] },
-            },
-            units: header.units,
-          } as Parameters<typeof Viewport>[0]['scene'] & object
-        }
-        return (await response.json()) as Parameters<typeof Viewport>[0]['scene'] & object
-      })
-      .then((loaded) => {
-        if (!cancelled) setScene(loaded)
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [sceneUrl])
-  return { scene, error }
-}
-
-function DetailDrawer({ doc, onClose, onOpenConversation, onOpenCadPane, notify }: DetailDrawerProps): JSX.Element {
+function DetailDrawer({ doc, catalog, onClose, onOpenConversation, onOpenCadPane, notify }: DetailDrawerProps): JSX.Element {
   const theme = useCadTheme()
   const [tab, setTab] = useState<PreviewTab>(doc.instanceCount > 0 ? 'assembly' : 'part')
   const [materializing, setMaterializing] = useState(false)
+  const [motion, setMotion] = useState<DrivePose | null>(null)
+  const [retry, setRetry] = useState(0)
 
   const ensureScene = useCallback(async (): Promise<void> => {
-    if (doc.partSceneUrl !== undefined || doc.opCount === 0) return
+    if (doc.opCount === 0 || (doc.partSceneUrl !== undefined && (doc.instanceCount === 0 || doc.assemblySceneUrl !== undefined))) return
     setMaterializing(true)
     try {
       await postSpace('preview', { id: doc.id })
@@ -2071,15 +2014,19 @@ function DetailDrawer({ doc, onClose, onOpenConversation, onOpenCadPane, notify 
     } finally {
       setMaterializing(false)
     }
-  }, [doc.id, doc.opCount, doc.partSceneUrl, notify])
+  }, [doc.id, doc.opCount, doc.partSceneUrl, doc.instanceCount, doc.assemblySceneUrl, notify])
 
   useEffect(() => {
     void ensureScene()
   }, [ensureScene])
 
-  const partScene = useScene(doc.partSceneUrl)
-  const assemblyScene = useScene(doc.assemblySceneUrl)
+  const partScene = useScene(doc.ansatzId && tab !== 'part' ? undefined : doc.partSceneUrl)
+  const assemblyUrl = doc.assemblySceneUrl
+  const assemblyScene = useScene(
+    assemblyUrl && retry > 0 ? `${assemblyUrl}${assemblyUrl.includes('?') ? '&' : '?'}retry=${retry}` : assemblyUrl,
+  )
   const drawingScene = useScene(doc.drawingSceneUrl)
+  const loadedVersion = sceneVersion(assemblyScene.loadedUrl)
   const tabScene = tab === 'part' ? partScene : tab === 'assembly' ? assemblyScene : drawingScene
   const tabUrl = tab === 'part' ? doc.partSceneUrl : tab === 'assembly' ? doc.assemblySceneUrl : doc.drawingSceneUrl
 
@@ -2090,8 +2037,19 @@ function DetailDrawer({ doc, onClose, onOpenConversation, onOpenCadPane, notify 
     </div>
   ), [])
 
+  const facts = (
+    <div style={styles.drawerFacts}>
+      {factRow('位置', doc.folderPath)}
+      {factRow('建模步数', String(doc.opCount))}
+      {factRow('体 / 实例 / 草图', `${doc.bodyCount} / ${doc.instanceCount} / ${doc.sketchCount}`)}
+      {factRow('工程图', doc.drawingCount > 0 ? `${doc.drawingCount} 张` : '未生成')}
+      {factRow('文件大小', humanSize(doc.sizeBytes))}
+      {factRow('更新时间', relTime(doc.updatedAt))}
+      {factRow('关联会话', doc.boundSessions.length > 0 ? `${doc.boundSessions.length} 个` : '无')}
+    </div>
+  )
   return (
-    <aside style={styles.drawer} data-cad-space-drawer="">
+    <aside style={{ ...styles.drawer, overflowY: 'auto' }} data-cad-space-drawer="">
       <div style={styles.drawerHead}>
         <span style={{ ...styles.cardIcon, width: 28, height: 28 }}>
           {badgeOf(doc) === 'assembly' ? <AssemblyGlyph /> : badgeOf(doc) === 'drawing' ? <DrawingGlyph /> : <PartGlyph />}
@@ -2101,7 +2059,7 @@ function DetailDrawer({ doc, onClose, onOpenConversation, onOpenCadPane, notify 
           <CloseGlyph />
         </button>
       </div>
-      <div style={styles.previewPane}>
+      <div style={{ ...styles.previewPane, minHeight: 250 }}>
         <div style={styles.drawerTabs}>
           <button type="button" style={{ ...styles.drawerTab, ...(tab === 'part' ? styles.drawerTabActive : {}) }} onClick={() => setTab('part')}>
             <PartGlyph /> 零件
@@ -2133,22 +2091,39 @@ function DetailDrawer({ doc, onClose, onOpenConversation, onOpenCadPane, notify 
                     : '该文档还没有生成这种视图；可以导出 .svg/.dxf 或在对话里让 AI 生成工程图。'}
               </div>
             </div>
+          ) : tab === 'assembly' && assemblyScene.error ? (
+            <div style={{ ...styles.empty, flex: '1 1 auto' }} role="alert">
+              <div style={styles.emptyTitle}>装配预览加载失败</div>
+              <div style={styles.emptyHint}>{assemblyScene.error}</div>
+              <button type="button" style={styles.dialogButton} onClick={() => setRetry((n) => n + 1)}>重新加载</button>
+            </div>
           ) : (
             <div style={styles.previewFill}>
-              <Viewport scene={tabScene.scene} error={tabScene.error} fill />
+              <Viewport scene={tabScene.scene} error={tabScene.error} fill
+                motion={tab === 'assembly' && motion?.opCount === loadedVersion ? motion : null} />
             </div>
           )}
         </div>
       </div>
-      <div style={styles.drawerFacts}>
-        {factRow('位置', doc.folderPath)}
-        {factRow('建模步数', String(doc.opCount))}
-        {factRow('体 / 实例 / 草图', `${doc.bodyCount} / ${doc.instanceCount} / ${doc.sketchCount}`)}
-        {factRow('工程图', doc.drawingCount > 0 ? `${doc.drawingCount} 张` : '未生成')}
-        {factRow('文件大小', humanSize(doc.sizeBytes))}
-        {factRow('更新时间', relTime(doc.updatedAt))}
-        {factRow('关联会话', doc.boundSessions.length > 0 ? `${doc.boundSessions.length} 个` : '无')}
-      </div>
+      {doc.ansatzId !== undefined ? (
+        <>
+          <div hidden={tab !== 'assembly'}>
+            <AnsatzDrive
+              catalog={catalog}
+              exampleId={doc.ansatzId}
+              docId={doc.id}
+              version={loadedVersion === doc.opCount ? loadedVersion : 0}
+              initial={doc.ansatzDrive}
+              onPose={setMotion}
+              onDrive={(drive, target, expectedVersion) => postExample<{ doc: SpaceDoc } & DriveResult>('drive', { id: doc.id, drive, target, expectedVersion })}
+            />
+          </div>
+          <details style={{ flex: 'none', padding: '10px 14px' }}>
+            <summary style={{ ...styles.factKey, fontSize: 12.5, cursor: 'pointer' }}>文档信息</summary>
+            {facts}
+          </details>
+        </>
+      ) : facts}
       <div style={styles.drawerActions}>
         <button type="button" style={styles.drawerPrimary} onClick={() => { void onOpenConversation(doc) }}>
           在对话中打开（设为当前文档）

@@ -37,6 +37,10 @@ export interface DocMeta {
   opCount: number
   bodyCount: number
   sourceKind?: DocSourceKind
+  /** Catalog id for independent motion controls. Only trusted catalog imports set this. */
+  ansatzId?: string
+  /** Last committed slider value. Previews never change this field. */
+  ansatzDrive?: { index: number; target: number }
 }
 
 export interface DocOpsSummary {
@@ -273,7 +277,7 @@ export class DocumentRegistry {
   async importDoc(
     name: string,
     payload: { version: number; ops: ModelOp[]; bodyNames: Record<string, string> },
-    options?: { folderId?: string | null; sourceKind?: DocSourceKind },
+    options?: { folderId?: string | null; sourceKind?: DocSourceKind; ansatzId?: string; ansatzDrive?: DocMeta['ansatzDrive'] },
   ): Promise<{ document: ModelDocument; meta: DocMeta }> {
     await this.ensureLoaded()
     const id = randomUUID()
@@ -298,6 +302,8 @@ export class DocumentRegistry {
       opCount: payload.version,
       bodyCount: summary.bodyCount,
       ...(options?.sourceKind === undefined ? {} : { sourceKind: options.sourceKind }),
+      ...(options?.ansatzId === undefined ? {} : { ansatzId: options.ansatzId }),
+      ...(options?.ansatzDrive === undefined ? {} : { ansatzDrive: { ...options.ansatzDrive } }),
     }
     this.state.docs.push(meta)
     await this.persist()
@@ -472,7 +478,7 @@ export class DocumentRegistry {
         ops: structuredClone(sourceDoc.doc.ops),
         bodyNames: { ...sourceDoc.doc.bodyNames },
       },
-      { folderId: targetFolder, sourceKind: sourceMeta.sourceKind },
+      { folderId: targetFolder, sourceKind: sourceMeta.sourceKind, ansatzId: sourceMeta.ansatzId, ansatzDrive: sourceMeta.ansatzDrive },
     )
     return meta
   }
@@ -546,11 +552,15 @@ export class DocumentRegistry {
   }
 
   /** Update a document's meta after recorded ops (write-through). */
-  async touch(docId: string, patch: { opCount?: number; bodyCount?: number; name?: string }): Promise<void> {
+  async touch(docId: string, patch: Partial<Pick<DocMeta, 'opCount' | 'bodyCount' | 'name' | 'ansatzDrive'>>): Promise<void> {
     await this.ensureLoaded()
     const meta = this.state.docs.find((doc) => doc.id === docId)
     if (meta === undefined) return
-    if (patch.opCount !== undefined) meta.opCount = patch.opCount
+    if (patch.opCount !== undefined && patch.opCount !== meta.opCount) {
+      meta.opCount = patch.opCount
+      delete meta.ansatzDrive
+    }
+    if (patch.ansatzDrive !== undefined) meta.ansatzDrive = { ...patch.ansatzDrive }
     if (patch.bodyCount !== undefined) meta.bodyCount = patch.bodyCount
     if (patch.name !== undefined && patch.name.trim() !== '') meta.name = patch.name.trim()
     meta.updatedAt = nowIso()

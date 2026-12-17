@@ -8,11 +8,15 @@ import React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CadScene, CadViewMeta } from './scene-types.js'
 import { mountViewer3D } from './viewer3d.js'
-import type { LiveViewer3DHandle, RenderMode } from './viewer3d.js'
+import type { BinaryScene3D, LiveViewer3DHandle, RenderMode, ViewerScene3D } from './viewer3d.js'
+import type { AssemblyMotion } from './assembly-motion.js'
 import { entityNodes, fitViewBox } from './viewer2d.js'
 import type { ViewBox } from './viewer2d.js'
 import { cadCanvasBackground, cadPaperColor, useCadTheme } from './theme.js'
 import type { CadTheme } from './theme.js'
+
+export type { AssemblyMotion, AssemblyPose } from './assembly-motion.js'
+export type { BinaryScene3D } from './viewer3d.js'
 
 /** Render-mode cycle order + button labels (shared by editor and cards). */
 export const RENDER_MODES: RenderMode[] = ['shaded-edges', 'shaded', 'wireframe']
@@ -77,15 +81,6 @@ export function readMeta(block: { meta?: unknown }): CadViewMeta | null {
     : null
 }
 
-/** Decoded binary scene — the same shape viewer3d consumes as CadScene3D. */
-export interface BinaryScene3D {
-  kind: '3d'
-  format: string
-  meshes: Array<{ name: string; color?: number; mode?: 'wire' | 'fill' | 'points'; positions: Float32Array; normals?: Float32Array; indices: Uint32Array; vertexCount: number; triangleCount: number }>
-  bounds: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }
-  units: string
-}
-
 interface BinMeshDesc2 {
   name: string
   color?: number
@@ -138,6 +133,8 @@ export function decodeBinaryScene(buffer: ArrayBuffer): BinaryScene3D {
 
 export interface SceneState {
   scene: CadScene | BinaryScene3D | null
+  /** URL of the displayed geometry, which may lag the requested revision. */
+  loadedUrl?: string
   error: string | null
 }
 
@@ -145,7 +142,7 @@ export interface SceneState {
  *  scene stays visible while re-fetching (stale-while-revalidate) — dropping
  *  to null would tear down and rebuild the whole viewer. */
 export function useScene(sceneUrl: string | undefined): SceneState {
-  const [scene, setScene] = useState<CadScene | null>(null)
+  const [loaded, setLoaded] = useState<Pick<SceneState, 'scene' | 'loadedUrl'>>({ scene: null })
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -160,7 +157,7 @@ export function useScene(sceneUrl: string | undefined): SceneState {
         return (await response.json()) as CadScene
       })
       .then((loaded) => {
-        if (!cancelled) setScene(loaded)
+        if (!cancelled) setLoaded({ scene: loaded, loadedUrl: sceneUrl })
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
@@ -170,7 +167,7 @@ export function useScene(sceneUrl: string | undefined): SceneState {
     }
   }, [sceneUrl])
 
-  return { scene, error }
+  return { ...loaded, error }
 }
 
 // ── viewports ────────────────────────────────────────────────────────────────
@@ -187,13 +184,15 @@ export interface ViewportSizing {
   highlight?: string | null
   /** Mesh names not drawn (assembly tree eye toggles). */
   hidden?: readonly string[]
+  /** Rigid placement deltas for the currently loaded assembly. */
+  motion?: AssemblyMotion | null
 }
 
-export function Viewport({ scene, error, height, fill, lazy, highlight, hidden }: SceneState & ViewportSizing & { lazy?: boolean }): JSX.Element {
+export function Viewport({ scene, error, height, fill, lazy, highlight, hidden, motion }: SceneState & ViewportSizing & { lazy?: boolean }): JSX.Element {
   // The last good scene wins over a failed re-fetch: a transient error must
   // not blank the viewer that is already displaying a model.
   if (scene !== null) {
-    if (scene.kind === '3d') return <Viewport3D scene={scene} height={height} fill={fill} lazy={lazy} highlight={highlight} hidden={hidden} />
+    if (scene.kind === '3d') return <Viewport3D scene={scene} height={height} fill={fill} lazy={lazy} highlight={highlight} hidden={hidden} motion={motion} />
     return <Viewport2D scene={scene} height={height} fill={fill} />
   }
   if (error !== null) return <div style={styles.error}>{error}</div>
@@ -208,7 +207,7 @@ function surfaceStyle(fill: boolean | undefined, height: number | string | undef
   }
 }
 
-function Viewport3D({ scene, height, fill, lazy, highlight, hidden }: { scene: Extract<CadScene, { kind: '3d' }> } & ViewportSizing & { lazy?: boolean }): JSX.Element {
+function Viewport3D({ scene, height, fill, lazy, highlight, hidden, motion }: { scene: ViewerScene3D } & ViewportSizing & { lazy?: boolean }): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const handleRef = useRef<LiveViewer3DHandle | null>(null)
   const [renderMode, setRenderMode] = useState<RenderMode>('shaded-edges')
@@ -216,6 +215,7 @@ function Viewport3D({ scene, height, fill, lazy, highlight, hidden }: { scene: E
   // Tracks what the handle already displays: the mount effect loads the
   // initial scene, so the first run of the update effect must not re-apply it.
   const appliedRef = useRef(scene)
+  const motionRef = useRef<AssemblyMotion | null>(null)
   // Self-heal generation: a lost WebGL context (browser context budget / GPU
   // reset) permanently blanks the persistent canvas — bumping this tears the
   // viewer down and remounts a fresh one. Rate-limited so a page over the
@@ -248,6 +248,7 @@ function Viewport3D({ scene, height, fill, lazy, highlight, hidden }: { scene: E
     const handle = mountViewer3D(container, appliedRef.current)
     handleRef.current = handle
     handle.setRenderMode(renderMode)
+    if (motionRef.current) handle.setMotion(motionRef.current)
     const onContextLost = (): void => {
       const now = Date.now()
       if (now - lastHealRef.current < 1000) return
@@ -268,8 +269,16 @@ function Viewport3D({ scene, height, fill, lazy, highlight, hidden }: { scene: E
   useEffect(() => {
     if (scene === appliedRef.current) return
     appliedRef.current = scene
+    motionRef.current = null
     handleRef.current?.setScene(scene)
   }, [scene])
+
+  useEffect(() => {
+    const next = motion ?? null
+    if (next === motionRef.current) return
+    motionRef.current = next
+    handleRef.current?.setMotion(next)
+  }, [motion])
 
   useEffect(() => {
     handleRef.current?.setRenderMode(renderMode)
@@ -277,11 +286,11 @@ function Viewport3D({ scene, height, fill, lazy, highlight, hidden }: { scene: E
 
   useEffect(() => {
     handleRef.current?.highlightMesh(highlight ?? null)
-  }, [highlight])
+  }, [highlight, visible, generation])
 
   useEffect(() => {
     handleRef.current?.setHiddenMeshes(hidden ?? [])
-  }, [hidden])
+  }, [hidden, visible, generation])
 
   const cycleRenderMode = useCallback(() => {
     setRenderMode((previous) => RENDER_MODES[(RENDER_MODES.indexOf(previous) + 1) % RENDER_MODES.length])

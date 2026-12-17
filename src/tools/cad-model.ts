@@ -14,7 +14,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { runModelOp, workerResetEpoch } from '../modeling/client.js'
+import { replayModelOp, runModelOp, workerResetEpoch, withWorkerLock } from '../modeling/client.js'
 import type { DrawingViewSpec, LoftSection, ModelOp, OpResult, WorkerMesh } from '../modeling/client.js'
 import { ModelDocument } from '../modeling/document.js'
 import { DocumentRegistry } from '../modeling/registry.js'
@@ -39,6 +39,7 @@ import {
 import type { Placement } from '../modeling/joints.js'
 import { toDcPrtDocument } from '../feature_script/dc_prt.js'
 import { createConstraintTools } from './cad-constraint.js'
+import { createAnsatzTools } from './cad-ansatz.js'
 import type { ConstraintModel } from '../modeling/constraints.js'
 
 export interface ModelToolDeps {
@@ -118,7 +119,7 @@ export function createModelTools(deps: ModelToolDeps): ToolDefinition[] {
     let replayedInstances: OpResult['instances'] | null = null
     for (const op of document.doc.ops) {
       try {
-        const result = await runModelOp(op)
+        const result = await replayModelOp(op)
         if (result.instances !== undefined) replayedInstances = result.instances
         // A replayed sketch re-discretizes its display payload (curves,
         // vertex dots, region fill) — cad_sketch_edit's rewrite path relies
@@ -218,7 +219,9 @@ export function createModelTools(deps: ModelToolDeps): ToolDefinition[] {
       await activateDocument(next)
       return
     }
-    if (syncedEpoch !== workerResetEpoch()) {
+    // A motion applied from CAD Space can update placements from cached meshes
+    // without touching the worker. Check the document version as well.
+    if (syncedEpoch !== workerResetEpoch() || (await deps.registry.resolve(bound))?.opCount !== document.doc.version) {
       await document.restore()
       await replayActiveDoc()
     }
@@ -1140,6 +1143,7 @@ export function createModelTools(deps: ModelToolDeps): ToolDefinition[] {
       // tree reads, and skipping copies marked pattern-derived instances as
       // missing (issue #6).
       await document.record(op, createdEntries.map((entry) => ({ bodyId: entry.bodyId, name: entry.name ?? entry.bodyId })))
+      await deps.registry.touch(document.doc.docId, { opCount: document.doc.version, bodyCount: meshCache.size })
       const meshes = [...meshCache.values()]
       const sceneUrlBase = deps.ensureSceneRoute()
       if (sceneUrlBase !== null && meshes.length > 0) {
@@ -2284,7 +2288,7 @@ export function createModelTools(deps: ModelToolDeps): ToolDefinition[] {
     assemblyMetaOf,
   })
 
-  return [
+  const tools: ToolDefinition[] = [
     cadCreatePrim,
     cadSketchNew,
     cadSketchEdit,
@@ -2321,6 +2325,16 @@ export function createModelTools(deps: ModelToolDeps): ToolDefinition[] {
     cadDocRename,
     cadDocDelete,
     ...constraintTools,
+  ]
+  // Hold the same lock as CAD Space throughout a live modeling operation.
+  // The catalog tools fetch outside it, then lock only the replay/commit.
+  return [
+    ...tools.map(tool => ({
+      ...tool,
+      execute: (args: unknown, exec: Parameters<ToolDefinition['execute']>[1]) =>
+        withWorkerLock(() => tool.execute(args, exec)),
+    })),
+    ...createAnsatzTools(deps, sessionKeyOf),
   ]
 }
 
@@ -2363,4 +2377,7 @@ export const MODEL_TOOL_NAMES = [
   'cad_constraint',
   'cad_solve',
   'cad_motion',
+  'cad_ansatz_list',
+  'cad_ansatz_import',
+  'cad_ansatz_drive',
 ] as const

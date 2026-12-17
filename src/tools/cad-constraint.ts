@@ -10,17 +10,15 @@
  *   `from` to `to` over N frames, solve every frame, apply the last
  *   successful placement, and return the motion table.
  *
- * Solver capability note: Ansatz is staged — today it implements
- * distance-to-origin (2D point) and rejects other kinds with a precise
- * "capability not implemented" tool error. The plumbing here is the finished
- * contract; as the solver's constraint coverage grows (Stage 1–3: general
- * numerics, rank analysis, full 2D/3D sets), these tools need no changes.
+ * Numeric dimensions use separate solves. Joint sweeps share a MotionSession
+ * so revolute phase, transmission coupling and branch selection are continuous.
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { runModelOp } from '../modeling/client.js'
 import type { ModelOp, OpResult } from '../modeling/client.js'
-import { solveModel } from '../modeling/ansatz-bridge.js'
+import { createMotionSession, solveModel } from '../modeling/ansatz-bridge.js'
+import type { Diagnostics, Entity, TrackedEnvelope } from 'ansatz-wasm/types/ansatz.js'
 import {
   buildSolverModel,
   normalizeConstraintModel,
@@ -63,86 +61,107 @@ function sceneUrl(ctx: ConstraintToolCtx): Record<string, unknown> {
   return { sceneUrl: `${base.replace('/scene', '/bin')}/asm-${ctx.getDocument().doc.docId}?v=${ctx.getDocument().doc.version}` }
 }
 
-interface SolveOutcome {
-  report: {
-    outcome: string
-    entities: Array<{ id: number; geometry?: Record<string, unknown> }>
-    diagnostics?: {
-      dof_total?: number
-      dof_remaining?: number
-      max_residual?: { residual?: number }
-      suggestions?: Array<{ action?: string; human_message?: string }>
-      redundant_constraints?: unknown[]
-    }
-  }
-  applied: number
-  instances: number
+/** Only call this for a converged solve or a reached tracking target. */
+function instancePoses(model: ConstraintModel, entities: Entity[]) {
+  const solved = solvedRigid3s(entities)
+  return model.entities.flatMap(({ id, instance }) => {
+    if (instance === undefined) return []
+    const pose = solved.get(id)
+    if (pose === undefined) throw new Error(`missing solved pose for instance ${instance}`)
+    return [{ instance, ...rigid3ToInstance(pose) }]
+  })
 }
 
-/**
- * Solve the stored model and apply rigid3 results to instance-bound entities.
- * Each applied placement goes through ctx.syncAssembly so the transform is
- * recorded in the op log (replay restores every instance) and the assembly
- * scene refreshes.
- */
-async function solveAndApply(ctx: ConstraintToolCtx): Promise<SolveOutcome> {
-  const model = ctx.constraintState.model
-  if (model === null) throw new Error('no constraint model yet — declare one with cad_constraint first')
-  const list = await runModelOp({ kind: 'assembly_list' })
-  const solverInput = buildSolverModel(model, list.instances ?? [])
-  const report = await solveModel(solverInput)
-  let applied = 0
-  const solved = solvedRigid3s(report.entities as never)
-  for (const entity of model.entities) {
-    if (entity.instance === undefined) continue
-    const pose = solved.get(entity.id)
-    if (pose === undefined) continue
-    const placement = rigid3ToInstance(pose)
-    const op: ModelOp = {
-      kind: 'assembly_transform',
-      instanceId: entity.instance,
-      translate: placement.translate,
-      rotate: placement.rotate,
-    }
-    const result = await runModelOp(op)
-    await ctx.syncAssembly(op, result)
-    applied++
-  }
-  return { report, applied, instances: list.instances?.length ?? 0 }
-}
-
-/** Apply one frame's solved poses without re-solving (motion playback path). */
-async function applyPoses(ctx: ConstraintToolCtx, poses: Array<{ instance: string; translate: [number, number, number]; rotate: [number, number, number] }>): Promise<number> {
-  let applied = 0
+/** Write accepted placements through the op log for replay and scene refresh. */
+async function applyPoses(ctx: ConstraintToolCtx, poses: ReturnType<typeof instancePoses>): Promise<number> {
   for (const pose of poses) {
     const op: ModelOp = { kind: 'assembly_transform', instanceId: pose.instance, translate: pose.translate, rotate: pose.rotate }
     const result = await runModelOp(op)
     await ctx.syncAssembly(op, result)
-    applied++
   }
-  return applied
+  return poses.length
+}
+
+async function solveAndApply(ctx: ConstraintToolCtx) {
+  const model = ctx.constraintState.model
+  if (model === null) throw new Error('no constraint model yet — declare one with cad_constraint first')
+  const { instances = [] } = await runModelOp({ kind: 'assembly_list' })
+  const report = await solveModel(buildSolverModel(model, instances))
+  // ok=true also covers inconsistent/not_converged. Their poses are diagnostic.
+  const applied = report.outcome === 'converged' ? await applyPoses(ctx, instancePoses(model, report.entities)) : 0
+  return { report, applied, instances: instances.length }
+}
+
+interface SweepFrame {
+  outcome: string
+  entities?: Entity[]
+}
+
+/**
+ * Revolute/prismatic use the scalar drive API. Multi-coordinate joints need
+ * explicit channels, even when the channel names overlap the scalar drives.
+ */
+function sweepDriver(input: ReturnType<typeof buildSolverModel>, id: number, coordinate?: string) {
+  const driver = input.constraints.find((entry) => entry.id === id)
+  if (!driver) throw new Error(`unknown constraint id: ${id}`)
+  const type = String(driver.kind.type)
+  if ((type === 'distance' || type === 'angle') && typeof driver.kind.value === 'number') {
+    if (coordinate !== undefined) throw new Error(`constraint ${id} is a dimension without a joint coordinate`)
+    // Copy the varied dimension once. The live constraint model must stay intact.
+    const varied = { ...driver.kind }
+    const constraints = input.constraints.map((entry) => entry === driver ? { ...entry, kind: varied } : entry)
+    return {
+      async step(value: number): Promise<SweepFrame> {
+        varied.value = value
+        const report = await solveModel({ ...input, constraints })
+        return { outcome: report.outcome, entities: report.outcome === 'converged' ? report.entities : undefined }
+      },
+      free: () => {},
+    }
+  }
+
+  const scalar = type === 'revolute' || type === 'prismatic'
+  const channels: Record<string, string[]> = {
+    revolute: ['rotation'], prismatic: ['slide'], helical: ['rotation', 'slide'],
+    cylindrical: ['rotation', 'slide'], spherical: ['rx', 'ry', 'rz'], mate: ['u', 'v', 'rotation'],
+  }
+  const allowed = channels[type]
+  if (!Array.isArray(allowed)) throw new Error(`constraint ${id} (${type}) has no numeric value or joint coordinate to drive`)
+  const channel = coordinate ?? allowed[0]!
+  if (!allowed.includes(channel)) throw new Error(`constraint ${id} (${type}) needs coordinate ${allowed.join('/')}`)
+  const session = createMotionSession({ model: input })
+  return {
+    async step(value: number): Promise<SweepFrame> {
+      const envelope: TrackedEnvelope = scalar ? session.drive(id, value) : session.driveCoordinate(id, channel, value)
+      if (!envelope.ok) throw new Error(envelope.error.message)
+      const { reached, stopped, report } = envelope.result
+      // Stopped motion can return a converged intermediate pose, not the requested frame.
+      if (!reached) return { outcome: stopped ?? 'stopped' }
+      return { outcome: report.outcome, entities: report.outcome === 'converged' ? report.entities : undefined }
+    },
+    free: () => session.free(),
+  }
 }
 
 export function createConstraintTools(ctx: ConstraintToolCtx): ToolDefinition[] {
   const cadConstraint = defineTool({
     name: 'cad_constraint',
     description:
-      'Declare the constraint model for the Ansatz solver: `entities` (2D geometry, or `instance` refs to assembly instances — their rigid3 poses sync live at solve time) + `constraints` ' +
-      '(coincident/collinear/parallel/perpendicular/tangent/distance/angle/symmetric/fixed/mate/coaxial with a/b entity ids and value params, mm & radians). ' +
-      'Persisted in the document op log; solved with cad_solve. Solver capability is staged — unsupported kinds fail with a precise diagnostic.',
-      parameters: {
-        entities: {
-          type: 'array',
-          description: 'Entities: {id, instance? (assembly instanceId) | geometry: {type: "point2"|"line2"|"circle2"|"arc2"|"rigid3", …}}. id: non-negative integer (u32) — or a string label, which is auto-mapped to a free integer; constraints reference entities by the same ids.',
-          items: { type: 'json', description: 'One entity object.' },
-        },
-        constraints: {
-          type: 'array',
-          description: 'Constraints: {type, a, b?, value?, label?} — e.g. {type: "distance", a: 0, b: null, value: 10}. a/b (and c/about for collinear/symmetric) are entity ids from the entities array (labels resolve to their mapped integers).',
-          items: { type: 'json', description: 'One constraint object.' },
-        },
-        clear: { type: 'boolean', description: 'Clear the stored constraint model.' },
+      'Declare an Ansatz assembly constraint model (mm, radians), persisted with the document. Use cad_solve for poses and diagnostics, cad_motion for a sweep. ' +
+      '3D: fixed, mate, coaxial, distance, angle, revolute, prismatic, cylindrical, helical, spherical, transmission. 2D: point2 distance to the origin.',
+    parameters: {
+      entities: {
+        type: 'array',
+        description: 'Entities: {id, instance} for a live assembly instance or {id, geometry} for a literal point2 or rigid3. An id may be a u32 or a string alias.',
+        items: { type: 'json', description: 'One entity object.' },
       },
+      constraints: {
+        type: 'array',
+        description: 'Flat {id?, type, ...} or native {id, kind: {type, ...}, label?}. a/b reference entities. Axial joints take a_axis/b_axis ({origin, direction} in local {x,y,z}); helical requires signed lead per turn. Revolute/prismatic accept drive. Transmission takes joint_a/joint_b (two revolute constraint ids or labels) and ratio.',
+        items: { type: 'json', description: 'One constraint object.' },
+      },
+      clear: { type: 'boolean', description: 'Clear the stored constraint model.' },
+    },
     output: {
       schema: {
         type: 'object',
@@ -176,7 +195,7 @@ export function createConstraintTools(ctx: ConstraintToolCtx): ToolDefinition[] 
         if (entities.length === 0) throw new Error('entities must list at least one entity (or pass clear: true)')
         model = normalizeConstraintModel(entities, constraints)
       }
-      const op: ModelOp = { kind: 'constraints', model: model as never }
+      const op: ModelOp = { kind: 'constraints', model }
       const result = await runModelOp(op)
       ctx.constraintState.model = model
       const syncValue = await ctx.syncAssembly(op, result)
@@ -199,15 +218,17 @@ export function createConstraintTools(ctx: ConstraintToolCtx): ToolDefinition[] 
   const cadSolve = defineTool({
     name: 'cad_solve',
     description:
-      'Solve the stored constraint model with the Ansatz solver, write solved rigid3 poses back onto the assembly instances (the Assembly tab refreshes), ' +
-      'and return the full diagnostics: outcome, DOF remaining, max residual, redundant constraints, and the solver\'s own suggestions (Chinese, agent-oriented).',
+      'Solve with Ansatz. Only converged results update assembly instance poses. A converged assembly can retain free motion. ' +
+      'Returns diagnostics including DOF, joint variables, residuals, conflicts, redundant constraints and suggestions.',
     parameters: {},
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          outcome: { type: 'string', required: true, description: 'converged | underconstrained | inconsistent.' },
+          outcome: { type: 'string', required: true, description: 'converged | inconsistent | not_converged.' },
+          diagnostics: { type: 'json', description: 'Full Ansatz diagnostics, including joints, conflicts and per-constraint residuals.' },
+          conflicts: { type: 'number', description: 'Proven conflict group count.' },
           viewId: { type: 'string', description: 'Assembly scene viewId.' },
           instances: { type: 'number', description: 'Assembly instance count.' },
           dofRemaining: { type: 'number', description: 'Degrees of freedom left unsolved.' },
@@ -229,13 +250,15 @@ export function createConstraintTools(ctx: ConstraintToolCtx): ToolDefinition[] 
     async execute(_args, exec: unknown) {
       await ctx.resolveDoc(exec)
       const { report, applied, instances } = await solveAndApply(ctx)
-      const diagnostics = report.diagnostics ?? {}
+      const diagnostics = report.diagnostics
       // The solver's own suggestion texts — the load-bearing LLM diagnostics.
       const suggestionText = (diagnostics.suggestions ?? [])
         .map((suggestion) => suggestion.human_message ?? suggestion.action ?? '')
         .filter((text) => text !== '')
       const value: Record<string, unknown> = {
         outcome: report.outcome,
+        diagnostics,
+        conflicts: diagnostics.conflicts?.length ?? 0,
         applied,
         viewId: `asm-${ctx.getDocument().doc.docId}`,
         instances,
@@ -258,10 +281,11 @@ export function createConstraintTools(ctx: ConstraintToolCtx): ToolDefinition[] 
   const cadMotion = defineTool({
     name: 'cad_motion',
     description:
-      'Kinematic sweep: drive one numeric constraint from `from` to `to` across N frames, solving each frame; writes the last successful placement to the assembly ' +
-      'and returns the per-frame motion table (value, outcome, placements). Use for animating mechanisms (e.g. crank angle or joint distance over time).',
+      'Sweep a dimension or joint across N targets in mm or radians. Joint targets share a continuous Ansatz session. ' +
+      'Returns per-frame outcomes and applies only the last converged frame that reached its target.',
     parameters: {
-      constraintId: { type: 'number', required: true, description: 'Id of the driving constraint (must have a numeric value).' },
+      constraintId: { type: 'number', required: true, description: 'Id of a distance/angle dimension, joint or mate. To move a transmission, drive a referenced revolute joint.' },
+      coordinate: { type: 'string', description: 'Omit for dimensions, revolute and prismatic. Helical/cylindrical: rotation or slide. Spherical: rx, ry, rz. Mate: u, v, rotation. First listed channel is the default.' },
       from: { type: 'number', required: true, description: 'Driver start value (mm or radians).' },
       to: { type: 'number', required: true, description: 'Driver end value.' },
       frames: { type: 'number', description: 'Frame count (default 8, min 2).' },
@@ -291,47 +315,33 @@ export function createConstraintTools(ctx: ConstraintToolCtx): ToolDefinition[] 
       await ctx.resolveDoc(exec)
       const model = ctx.constraintState.model
       if (model === null) throw new Error('no constraint model yet — declare one with cad_constraint first')
-      const driver = model.constraints.find((constraint) => constraint.id === args.constraintId)
-      if (driver === undefined) throw new Error(`unknown constraint id: ${args.constraintId}`)
-      if (typeof driver.kind.value !== 'number') throw new Error(`constraint ${args.constraintId} has no numeric value to drive`)
-
       const frameCount = Math.max(2, Math.trunc(args.frames ?? 8))
+      if (![args.from, args.to, frameCount].every(Number.isFinite)) throw new Error('motion range and frames must be finite')
       const list = await runModelOp({ kind: 'assembly_list' })
       const solverInput = buildSolverModel(model, list.instances ?? [])
-      const byEntity = new Map(model.entities.map((entity) => [entity.id, entity]))
+      const driver = sweepDriver(solverInput, args.constraintId, args.coordinate)
       const table: string[] = []
       let converged = 0
-      let lastGood: Array<{ instance: string; translate: [number, number, number]; rotate: [number, number, number] }> | null = null
-      for (let frame = 0; frame < frameCount; frame++) {
-        const value = args.from + ((args.to - args.from) * frame) / (frameCount - 1)
-        const frameModel = structuredClone(solverInput) as typeof solverInput
-        for (const constraint of frameModel.constraints) {
-          if (constraint.id === args.constraintId) constraint.kind.value = value
-        }
-        let line: string
-        try {
-          const report = await solveModel(frameModel)
-          const solved = solvedRigid3s(report.entities as never)
-          const placements: Array<{ instance: string; translate: [number, number, number]; rotate: [number, number, number] }> = []
-          for (const [entityId, pose] of solved) {
-            const entity = byEntity.get(entityId)
-            if (entity?.instance === undefined) continue
-            placements.push({ instance: entity.instance, ...rigid3ToInstance(pose) })
+      let lastGood: ReturnType<typeof instancePoses> = []
+      try {
+        for (let frame = 0; frame < frameCount; frame++) {
+          const value = args.from + ((args.to - args.from) * frame) / (frameCount - 1)
+          const prefix = `frame ${frame}: value=${value.toFixed(3)}`
+          try {
+            const result = await driver.step(value)
+            if (result.entities) {
+              lastGood = instancePoses(model, result.entities)
+              converged++
+            }
+            table.push(`${prefix} ${result.outcome} · ${result.entities ? lastGood.length : 0} poses`)
+          } catch (error) {
+            table.push(`${prefix} ✗ ${error instanceof Error ? error.message.slice(0, 120) : String(error)}`)
           }
-          if (report.outcome !== 'inconsistent') {
-            converged++
-            lastGood = placements
-          }
-          line = `frame ${frame}: value=${value.toFixed(3)} ${report.outcome} · ${placements.length} poses`
-        } catch (error) {
-          line = `frame ${frame}: value=${value.toFixed(3)} ✗ ${error instanceof Error ? error.message.slice(0, 120) : String(error)}`
         }
-        table.push(line)
+      } finally {
+        driver.free()
       }
-      let applied = 0
-      if (lastGood !== null && lastGood.length > 0) {
-        applied = await applyPoses(ctx, lastGood)
-      }
+      const applied = await applyPoses(ctx, lastGood)
       const value: Record<string, unknown> = {
         frames: frameCount,
         converged,
@@ -359,6 +369,9 @@ function renderSolve(value: Record<string, unknown>, model: ConstraintModel | nu
   if (model !== null && model.constraints.length > 0) {
     lines.push(`模型: ${model.entities.length} 实体 · ${model.constraints.length} 约束 (${model.constraints.map((c) => `#${c.id} ${String(c.kind.type)}`).join(', ')})`)
   }
+  const diagnostics = value.diagnostics as Diagnostics | undefined
+  for (const group of diagnostics?.conflicts ?? []) lines.push(group.human_message)
+  for (const joint of diagnostics?.joints ?? []) lines.push(joint.human_message)
   for (const suggestion of suggestions.slice(0, 4)) lines.push(`建议: ${suggestion}`)
   return lines.join('\n')
 }

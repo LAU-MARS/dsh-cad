@@ -280,13 +280,16 @@ export type ModelOp = {
 };
 export interface ModelClient {
     /** Run one modeling operation on this client's worker. */
-    run(op: ModelOp, timeoutMs?: number): Promise<OpResult>;
+    run(op: ModelOp, timeoutMs?: number, deferMesh?: boolean): Promise<OpResult>;
     /** Terminate the worker and fail any in-flight jobs. */
     dispose(): void;
 }
 export declare function createModelClient(): ModelClient;
 /** Run one modeling operation on the shared session worker. */
 export declare function runModelOp(op: ModelOp, timeoutMs?: number): Promise<OpResult>;
+/** Skip temporary primitive/profile previews during replay. Keep boolean
+ * triangulation: OCCT reuses it for subsequent operations on the same faces. */
+export declare function replayModelOp(op: ModelOp): Promise<OpResult>;
 export declare function withWorkerLock<T>(fn: () => Promise<T>): Promise<T>;
 /** Current reset epoch of the shared worker (see above). */
 export declare function workerResetEpoch(): number;

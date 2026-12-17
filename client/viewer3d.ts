@@ -10,6 +10,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { decodeF32, decodeU32 } from './decode.js'
 import { ViewCube } from './viewcube.js'
 import { PickingController } from './picking.js'
+import { applyAssemblyMotion } from './assembly-motion.js'
+import type { AssemblyMotion } from './assembly-motion.js'
 import { demoBracketGeometry, DEMO_BOUNDS } from './demo-model.js'
 import type { CadScene3D, CadMesh } from './scene-types.js'
 import { cadScenePalette, getCadTheme, subscribeCadTheme } from './theme.js'
@@ -33,14 +35,15 @@ export interface Viewer3DHandle {
   dispose(): void
 }
 
-/** A displayable 3D scene: JSON form (base64 attributes) or decoded binary. */
-export type ViewerScene3D = CadScene3D | {
+/** A decoded binary scene uses typed arrays instead of base64 attributes. */
+export interface BinaryScene3D {
   kind: '3d'
   format: string
-  meshes: Array<Record<string, unknown>>
+  meshes: Array<{ name: string; color?: number; mode?: 'wire' | 'fill' | 'points'; positions: Float32Array; normals?: Float32Array; indices: Uint32Array; vertexCount: number; triangleCount: number }>
   bounds: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }
   units: string
 }
+export type ViewerScene3D = CadScene3D | BinaryScene3D
 
 export interface LiveViewer3DHandle extends Viewer3DHandle {
   /**
@@ -48,6 +51,8 @@ export interface LiveViewer3DHandle extends Viewer3DHandle {
    * survive, the user's viewpoint is preserved (depth planes re-fitted).
    */
   setScene(scene: ViewerScene3D): void
+  /** Transform the displayed assembly in place. A scene swap clears the preview. */
+  setMotion(motion: AssemblyMotion | null): void
   /**
    * Emissive-highlight the mesh with this name (the assembly tree's part
    * selection); null clears. Survives scene swaps — re-applied to new meshes.
@@ -785,6 +790,13 @@ export function mountViewer3D(container: HTMLElement, scene: ViewerScene3D): Liv
       applyRenderMode(cadRoot, next, dark)
     },
     setScene,
+    setMotion(motion): void {
+      if (disposed) return
+      // A changing drive status can resize the viewport during a drag.
+      // Keep the same camera when that happens, including after the save.
+      if (motion) markInteracted()
+      applyAssemblyMotion(cad.children, motion)
+    },
     highlightMesh,
     setHiddenMeshes,
     resetView(): void {

@@ -169,7 +169,7 @@ interface Pending {
 
 export interface ModelClient {
   /** Run one modeling operation on this client's worker. */
-  run(op: ModelOp, timeoutMs?: number): Promise<OpResult>
+  run(op: ModelOp, timeoutMs?: number, deferMesh?: boolean): Promise<OpResult>
   /** Terminate the worker and fail any in-flight jobs. */
   dispose(): void
 }
@@ -203,8 +203,9 @@ export function createModelClient(): ModelClient {
       if (response.ok && response.result !== undefined) job.resolve(response.result)
       else job.reject(new Error(response.error ?? 'modeling operation failed'))
     })
-    spawned.on('error', (error: Error) => failAll(error))
+    spawned.on('error', (error: Error) => { if (worker === spawned) failAll(error) })
     spawned.on('exit', (code: number) => {
+      if (worker !== spawned) return
       if (code !== 0) failAll(new Error(`the modeling worker exited unexpectedly (code ${code})`))
       worker = null
       ready = null
@@ -229,12 +230,22 @@ export function createModelClient(): ModelClient {
     const spawned = spawn()
     worker = spawned.worker
     ready = spawned.ready
-    await ready
-    return worker
+    try {
+      await ready
+      return spawned.worker
+    } catch (error) {
+      // Release a failed boot and its WASM heap. The next request can retry.
+      if (worker === spawned.worker) {
+        worker = null
+        ready = null
+        await spawned.worker.terminate()
+      }
+      throw error
+    }
   }
 
   return {
-    async run(op: ModelOp, timeoutMs = 180_000): Promise<OpResult> {
+    async run(op: ModelOp, timeoutMs = 180_000, deferMesh = false): Promise<OpResult> {
       if (disposed) throw new Error('modeling client has been disposed')
       const active = await ensureWorker()
       const jobId = nextJobId++
@@ -244,7 +255,7 @@ export function createModelClient(): ModelClient {
           reject(new Error(`modeling operation timed out after ${timeoutMs}ms`))
         }, timeoutMs)
         pending.set(jobId, { resolve, reject, timer })
-        active.postMessage({ jobId, op })
+        active.postMessage({ jobId, op, deferMesh })
       })
     },
     dispose(): void {
@@ -273,6 +284,12 @@ export async function runModelOp(op: ModelOp, timeoutMs = 180_000): Promise<OpRe
   const result = await sharedClient.run(op, timeoutMs)
   if (op.kind === 'reset') resetEpoch += 1
   return result
+}
+
+/** Skip temporary primitive/profile previews during replay. Keep boolean
+ * triangulation: OCCT reuses it for subsequent operations on the same faces. */
+export function replayModelOp(op: ModelOp): Promise<OpResult> {
+  return op.kind === 'reset' ? runModelOp(op) : sharedClient.run(op, undefined, true)
 }
 
 /**

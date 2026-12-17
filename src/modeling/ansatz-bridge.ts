@@ -20,18 +20,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import type { MotionSession } from 'ansatz-wasm'
+import type { SolveReport } from 'ansatz-wasm/types/ansatz.js'
 
-/** The solver's solve report (outcome + solved entities + diagnostics). */
-export interface AnsatzSolveReport {
-  outcome: string
-  entities: Array<{ id: number; geometry?: Record<string, unknown> }>
-  diagnostics?: Record<string, unknown>
-}
+export type AnsatzSolveReport = SolveReport
 
 /** The wasm shell's surface (wasm-pack nodejs target). */
 interface AnsatzWasmModule {
   solveJson(modelJson: string): string
   version(): string
+  MotionSession?: typeof MotionSession
 }
 
 const require_ = createRequire(import.meta.url)
@@ -102,13 +100,24 @@ function unwrapEnvelope(envelopeJson: string): AnsatzSolveReport {
   throw new Error(`ansatz ${kind}: ${message}`)
 }
 
-/** Solve one model with the wasm solver. */
-export async function solveModel(model: unknown, options: { wasmDir?: string } = {}): Promise<AnsatzSolveReport> {
-  const wasmDir = options.wasmDir ?? resolveAnsatzWasmDir()
+function requireSolver(dir?: string): AnsatzWasmModule {
+  const wasmDir = dir ?? resolveAnsatzWasmDir()
   if (wasmDir === null) {
     throw new Error('the Ansatz solver is unavailable — install it (npm install ansatz-wasm) or point DSH_ANSATZ_WASM at a built wasm package')
   }
-  return unwrapEnvelope(loadWasm(wasmDir).solveJson(JSON.stringify(model)))
+  return loadWasm(wasmDir)
+}
+
+/** Solve one model with the wasm solver. */
+export async function solveModel(model: unknown, options: { wasmDir?: string } = {}): Promise<AnsatzSolveReport> {
+  return unwrapEnvelope(requireSolver(options.wasmDir).solveJson(JSON.stringify(model)))
+}
+
+/** Start continuous tracking. The caller owns the session and must free it in a finally block. */
+export function createMotionSession(input: unknown): MotionSession {
+  const { MotionSession } = requireSolver()
+  if (MotionSession === undefined) throw new Error('motion tracking requires ansatz-wasm >= 0.5.0 (check DSH_ANSATZ_WASM)')
+  return new MotionSession(input)
 }
 
 /** Solver version string, or null when the solver is unavailable. */

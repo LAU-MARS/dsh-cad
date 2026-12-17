@@ -11,15 +11,22 @@
  * lives in a module store so remounts never lose it.
  */
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react'
+import type { JSX } from 'react'
 import type { CadViewMeta } from './scene-types.js'
 import { mountCadEditor3D } from './viewer3d.js'
-import { readKind, readLatest, subscribeLatest, useScene, Viewport } from './viewport.js'
+import { readKind, subscribeLatest, useScene, Viewport } from './viewport.js'
 import { sceneVersion, setPollSession, useActiveDoc, useDocVersion, withDocVersion } from './doc-revision.js'
 import type { DocKind } from './viewport.js'
 import { AssemblyTree, useAssemblyTree } from './assembly-tree.js'
 import { FeatureTree, useFeatureTree } from './feature-tree.js'
 import { cadCanvasBackground, useCadTheme } from './theme.js'
-import { refreshSpaceSnapshot } from './cad-space.js'
+import { latestSpaceDoc, postExample, refreshSpaceSnapshot } from './cad-space.js'
+import type { SpaceDoc } from './cad-space.js'
+import { openCadPane, paneMetas, showCadSpace } from './open-cad-pane.js'
+import type { CadPaneSelection } from './open-cad-pane.js'
+import { AnsatzDrive, ansatzStyles, useAnsatzCatalog } from './ansatz-examples.js'
+import type { DriveResult } from './ansatz-examples.js'
+import type { DrivePose } from './drive-preview.js'
 
 // ── harness services (structural, defensive) ────────────────────────────────
 
@@ -32,19 +39,22 @@ export interface SessionsLike {
   binding?(id: string): { session: { getSnapshot(): unknown; subscribe(fn: () => void): () => void } } | undefined
 }
 
-/** Root-scope standard kit: the useSessions selector hook arrives as a prop. */
+interface SessionList {
+  current?: string
+  byId?: Record<string, { retainedBy?: { mainView?: number } }>
+}
+
 export interface CadSidePanelProps {
-  useSessions?: <S>(selector: (state: { current?: string }) => S) => S
+  useSessions?: <S>(selector: (state: SessionList) => S) => S
 }
 
 /**
- * What the `sidebar.right.pane.tab` keyed seat passes a tab body (structural:
- * useTabInfo/sessionId/store/inject extras are ignored; only the sessions
- * selector hook is consumed, and it too is optional — the sessions service
- * closure is the fallback channel).
+ * dsh keeps a separate tab navigation and renderer for each conversation.
+ * Its seat supplies the owning session even while the tab is retained.
  */
-export interface CadPaneSeatProps {
-  useSessions?: <S>(selector: (state: { current?: string }) => S) => S
+export interface CadPaneSeatProps extends CadSidePanelProps {
+  sessionId?: string
+  useTabInfo?: () => { tab?: { navigation?: { params?: { cad?: CadPaneSelection } }; visible?: boolean } }
   [extra: string]: unknown
 }
 
@@ -68,17 +78,13 @@ const noopSubscribe = (): (() => void) => () => {}
 
 const EMPTY_METAS: Record<DocKind, CadViewMeta | undefined> = { part: undefined, assembly: undefined, drawing: undefined }
 
-/** Stable-snapshot cache: useSyncExternalStore forbids fresh objects per call. */
-let lastScanned: Record<DocKind, CadViewMeta | undefined> = EMPTY_METAS
-
 /**
  * The freshest CAD meta per tab kind of the current session. The session
  * observable is authoritative (reactive whatever tab is visible); the
  * card-fed latest-memory only drives the panel when the sessions service is
  * unreachable.
  */
-function useKindMetas(useSessions: CadSidePanelProps['useSessions'], sessions: SessionsLike | undefined): Record<DocKind, CadViewMeta | null> {
-  const current = useSessions?.((state) => state.current)
+function useKindMetas(current: string | undefined, sessions: SessionsLike | undefined): Record<DocKind, CadViewMeta | null> {
   const face = useMemo(() => {
     if (sessions === undefined || current === undefined) return undefined
     return sessions.binding?.(current)?.session
@@ -90,9 +96,12 @@ function useKindMetas(useSessions: CadSidePanelProps['useSessions'], sessions: S
   }, [face])
   const getMetas = useMemo(() => {
     if (face === undefined) return (): Record<DocKind, CadViewMeta | undefined> => EMPTY_METAS
+    // dsh may keep several conversation panes mounted. Sharing this cache
+    // across them makes each snapshot read invalidate the other pane.
+    let lastScanned = EMPTY_METAS
     return (): Record<DocKind, CadViewMeta | undefined> => {
       const next = scanNewestCadMetas(face.getSnapshot())
-      if (lastScanned !== EMPTY_METAS && lastScanned.part === next.part && lastScanned.assembly === next.assembly && lastScanned.drawing === next.drawing) {
+      if (lastScanned.part === next.part && lastScanned.assembly === next.assembly && lastScanned.drawing === next.drawing) {
         return lastScanned
       }
       lastScanned = next
@@ -105,9 +114,9 @@ function useKindMetas(useSessions: CadSidePanelProps['useSessions'], sessions: S
   const [, forceUpdate] = useReducer((tick: number) => tick + 1, 0)
   useEffect(() => subscribeLatest(() => { forceUpdate() }), [])
 
-  if (sessions !== undefined) {
+  if (face !== undefined) {
     return {
-      part: sessionMetas.part ?? null,
+      part: sessionMetas.part ?? readKind('part')?.meta ?? null,
       assembly: sessionMetas.assembly ?? readKind('assembly')?.meta ?? null,
       drawing: sessionMetas.drawing ?? readKind('drawing')?.meta ?? null,
     }
@@ -146,6 +155,7 @@ function emitTabs(): void {
 }
 
 function ensureTab(kind: DocKind): void {
+  if (activeTab === kind) return
   if (!tabsState.some((tab) => tab.id === kind)) {
     tabsState = [...tabsState, { id: kind }]
   }
@@ -179,38 +189,6 @@ function useTabs(): { tabs: PanelTab[]; active: DocKind | null } {
     },
     () => tabsSnapshot,
     () => tabsSnapshot,
-  )
-}
-
-// ── preview document store (module level, same pattern as the tab store) ────
-
-/** A document picked from the file list, previewed in the Part tab. */
-interface PreviewDoc {
-  docId: string
-  name: string
-  sceneUrl: string
-}
-
-let previewDocState: PreviewDoc | null = null
-let previewSnapshot: PreviewDoc | null = previewDocState
-const previewListeners = new Set<() => void>()
-
-function setPreviewDoc(next: PreviewDoc | null): void {
-  previewDocState = next
-  previewSnapshot = next
-  for (const listener of previewListeners) listener()
-}
-
-function usePreviewDoc(): PreviewDoc | null {
-  return useSyncExternalStore(
-    (onChange) => {
-      previewListeners.add(onChange)
-      return () => {
-        previewListeners.delete(onChange)
-      }
-    },
-    () => previewSnapshot,
-    () => previewSnapshot,
   )
 }
 
@@ -316,14 +294,6 @@ function NewTabMenu({ onPick, onClose }: { onPick: (kind: DocKind) => void; onCl
 
 // ── the file-space (documents) menu ─────────────────────────────────────────
 
-interface DocsEntry {
-  id: string
-  name: string
-  bodies: number
-  updatedAt: string
-  sceneUrl?: string
-}
-
 /** Compact relative time for the file list (刚刚 / 5 分钟前 / 3 天前). */
 function relTime(iso: string): string {
   const ms = Date.now() - Date.parse(iso)
@@ -336,9 +306,11 @@ function relTime(iso: string): string {
   return `${Math.floor(hours / 24)} 天前`
 }
 
-function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClose: () => void }): JSX.Element {
+function DocsMenu({ activeDocId, onClose, onDeleted }: {
+  activeDocId: string | null; onClose: () => void; onDeleted: (id: string) => void
+}): JSX.Element {
   const ref = useRef<HTMLDivElement | null>(null)
-  const [entries, setEntries] = useState<DocsEntry[] | null>(null)
+  const [entries, setEntries] = useState<SpaceDoc[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirmingId, setConfirmingId] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -365,8 +337,8 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
   const refresh = useCallback((): void => {
     setEntries(null)
     setError(null)
-    fetch('/dsh-cad/docs')
-      .then((response) => (response.ok ? (response.json() as Promise<{ docs?: DocsEntry[] }>) : Promise.reject(new Error(`HTTP ${response.status}`))))
+    fetch('/dsh-cad/space/snapshot')
+      .then((response) => (response.ok ? (response.json() as Promise<{ docs?: SpaceDoc[] }>) : Promise.reject(new Error(`HTTP ${response.status}`))))
       .then((payload) => { setEntries(payload.docs ?? []) })
       .catch((cause: unknown) => { setError(cause instanceof Error ? cause.message : String(cause)) })
   }, [])
@@ -376,29 +348,20 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
   const deleteDoc = (id: string): void => {
     setBusyId(id)
     fetch(`/dsh-cad/docs/delete?id=${encodeURIComponent(id)}`, { method: 'POST' })
-      .then(() => {
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
         setConfirmingId(null)
-        if (previewSnapshot?.docId === id) setPreviewDoc(null)
+        onDeleted(id)
         refresh()
       })
       .catch((cause: unknown) => { setError(cause instanceof Error ? cause.message : String(cause)) })
       .finally(() => { setBusyId(null) })
   }
 
-  const activateDoc = (id: string, name: string): void => {
-    setBusyId(id)
-    fetch('/dsh-cad/space/activate', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id, sessionId: '_default' }),
-    })
-      .then((response) => {
-        if (!response.ok) return response.json().then((payload: { error?: string }) => { throw new Error(payload.error ?? `HTTP ${response.status}`) })
-        void refreshSpaceSnapshot()
-        setPreviewDoc({ docId: id, name, sceneUrl: `/dsh-cad/bin/${id}` })
-        ensureTab('part')
-        onClose()
-      })
+  const openDoc = (doc: SpaceDoc, activate: boolean): void => {
+    setBusyId(doc.id)
+    void openCadPane(doc, { activate })
+      .then(() => { if (activate) void refreshSpaceSnapshot(); onClose() })
       .catch((cause: unknown) => { setError(cause instanceof Error ? cause.message : String(cause)) })
       .finally(() => { setBusyId(null) })
   }
@@ -430,8 +393,7 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
           type="button"
           style={panelStyles.docsOpenSpace}
           onClick={() => {
-            const layout = (window as unknown as { __dshCadSelectSpace?: () => void }).__dshCadSelectSpace
-            if (typeof layout === 'function') layout()
+            showCadSpace()
             onClose()
           }}
           title="打开全屏 CAD 空间（文件夹 / 导入 / 导出 / 预览）"
@@ -449,8 +411,8 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
       </div>
       {error !== null ? <div style={panelStyles.docsError}>{error}</div> : null}
       {entries === null && error === null ? <div style={panelStyles.docsHintRow}>加载中…</div> : null}
-      {filtered !== null && filtered.length === 0 ? (
-        <div style={panelStyles.docsHintRow}>{entries.length === 0 ? '还没有建模文档 — 在对话中建模后会出现在这里' : '没有匹配的文档'}</div>
+      {filtered?.length === 0 ? (
+        <div style={panelStyles.docsHintRow}>{entries?.length === 0 ? '还没有建模文档 — 在对话中建模后会出现在这里' : '没有匹配的文档'}</div>
       ) : null}
       {filtered?.map((doc) => {
         const isActive = doc.id === activeDocId
@@ -474,21 +436,16 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
                   type="button"
                   role="menuitem"
                   style={panelStyles.docRowMain}
-                  onClick={() => {
-                    if (doc.sceneUrl !== undefined) {
-                      setPreviewDoc({ docId: doc.id, name: doc.name, sceneUrl: doc.sceneUrl })
-                      ensureTab('part')
-                      onClose()
-                    }
-                  }}
-                  title={doc.sceneUrl === undefined ? '空文档（无场景）' : '点击预览'}
+                  disabled={busyId !== null}
+                  onClick={() => { openDoc(doc, false) }}
+                  title="点击预览"
                 >
                   <span style={panelStyles.menuIcon}><DocIcon /></span>
                   <span style={{ ...panelStyles.menuLabel, ...(isActive ? { color: 'var(--dsw-alias-label-primary,#4d6bfe)', fontWeight: 600 } : {}) }}>
                     {doc.name}
                     {isActive ? ' · 当前' : ''}
                   </span>
-                  <span style={panelStyles.menuHint}>{doc.bodies} 体 · {relTime(doc.updatedAt)}</span>
+                  <span style={panelStyles.menuHint}>{doc.bodyCount} 体 · {relTime(doc.updatedAt)}</span>
                 </button>
                 {confirmingId === doc.id ? (
                   <span style={panelStyles.docConfirm}>
@@ -507,7 +464,7 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
                       aria-label={`将 ${doc.name} 设为当前会话文档`}
                       title="设为当前会话文档"
                       disabled={busyId === doc.id}
-                      onClick={() => { activateDoc(doc.id, doc.name) }}
+                      onClick={() => { openDoc(doc, true) }}
                     >
                       ✓
                     </button>
@@ -549,15 +506,34 @@ function DocsMenu({ activeDocId, onClose }: { activeDocId: string | null; onClos
  * tab's body. No positioning shell here — the pane's tab strip (host chrome)
  * owns width, collapse, float, and fullscreen.
  */
-function CadPanelContent(props: {
-  useSessions?: CadSidePanelProps['useSessions']
-  sessions: SessionsLike | undefined
-}): JSX.Element {
+function CadPanelContent(props: CadPaneSeatProps & { sessions: SessionsLike | undefined }): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false)
   const [docsOpen, setDocsOpen] = useState(false)
-  const metas = useKindMetas(props.useSessions, props.sessions)
-  const sessionId = props.useSessions?.((state) => state.current) ?? null
-  useEffect(() => { setPollSession(sessionId) }, [sessionId])
+  const tab = props.useTabInfo?.().tab
+  const current = props.useSessions?.(state => state.current ??
+    Object.entries(state.byId ?? {}).find(([, s]) => (s.retainedBy?.mainView ?? 0) > 0)?.[0])
+  const sessionId = props.sessionId ?? current
+  const following = useKindMetas(sessionId, props.sessions)
+  const bound = useActiveDoc()
+  useEffect(() => {
+    if (tab?.visible !== false) setPollSession(sessionId ?? null)
+  }, [sessionId, tab?.visible])
+  const request = tab?.navigation?.params?.cad
+  const [dismissed, dismiss] = useState<CadPaneSelection>()
+  const chosen = request === dismissed ? undefined : request
+  const doc = chosen?.doc
+  const metas = doc ? paneMetas(doc) : following
+  useEffect(() => {
+    if (doc && tab?.visible !== false) ensureTab(doc.assemblySceneUrl ? 'assembly' : doc.partSceneUrl || !doc.drawingSceneUrl ? 'part' : 'drawing')
+  }, [doc, tab?.visible])
+  // Once an explicit activation is confirmed, the next chat document
+  // change hands the pane back to live tracking.
+  const confirmed = useRef<CadPaneSelection>()
+  useEffect(() => {
+    if (!chosen?.activate || tab?.visible === false || !bound) return
+    if (bound.id === chosen.doc.id) confirmed.current = chosen
+    else if (confirmed.current === chosen) dismiss(chosen)
+  }, [chosen, bound, tab?.visible])
   const { tabs, active } = useTabs()
   const activeMeta = active === null ? null : metas[active]
 
@@ -627,13 +603,21 @@ function CadPanelContent(props: {
       ) : null}
       {docsOpen ? (
         <DocsMenu
-          activeDocId={metas.part?.viewId ?? null}
+          activeDocId={bound?.id ?? following.part?.viewId ?? null}
+          onDeleted={id => { if (doc?.id === id) dismiss(request) }}
           onClose={() => { setDocsOpen(false) }}
         />
       ) : null}
+      {doc && (
+        <div style={panelStyles.previewBar}>
+          <span style={panelStyles.previewLabel}>{chosen?.activate ? '当前文档' : '预览'} · {doc.name}</span>
+          <button type="button" style={panelStyles.previewBack} onClick={() => dismiss(chosen)}>返回跟踪</button>
+        </div>
+      )}
       <div style={panelStyles.body}>
-        {active === 'part' ? <PartTabBody meta={metas.part} /> : null}
-        {active === 'assembly' ? <AssemblyTabBody meta={metas.assembly} /> : null}
+        {active === 'part' ? <PartTabBody meta={metas.part} selectedDoc={!!doc} /> : null}
+        {active === 'assembly' ? <AssemblyTabBody key={metas.assembly?.viewId} meta={metas.assembly}
+          exampleId={doc?.ansatzId} initial={doc?.ansatzDrive} /> : null}
         {active === 'drawing' ? <DrawingTabBody meta={metas.drawing} /> : null}
       </div>
     </>
@@ -644,15 +628,14 @@ function CadPanelContent(props: {
  * The host-rightbar-pane body: the same content with no shell of its own —
  * the pane's tab strip (host chrome) owns width, collapse, float, and
  * fullscreen, and the session layout remembers the open tab. The seat passes
- * its own props (useTabInfo, sessionId, useSessions, …); only `useSessions`
- * is consumed, and the sessions service closure remains the fallback when a
- * seat build omits it.
+ * its own props (useTabInfo, sessionId, useSessions, …).
  */
 export function makeCadPaneBody(sessions: SessionsLike | undefined): (props: CadPaneSeatProps) => JSX.Element {
   return function CadPaneBody(props: CadPaneSeatProps): JSX.Element {
     return (
       <div data-cad-pane="" style={panelStyles.paneRoot}>
-        <CadPanelContent useSessions={props.useSessions} sessions={sessions} />
+        <CadPanelContent useSessions={props.useSessions} useTabInfo={props.useTabInfo}
+          sessionId={props.sessionId} sessions={sessions} />
       </div>
     )
   }
@@ -664,9 +647,7 @@ export function makeCadPaneBody(sessions: SessionsLike | undefined): (props: Cad
  * with the feature tree (sketches + features, eye toggles) floating over it.
  * A document picked in the file list overrides the tab until the session
  * produces a new CAD result (auto-return to live tracking). */
-function PartTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
-  const preview = usePreviewDoc()
-
+function PartTabBody({ meta, selectedDoc }: { meta: CadViewMeta | null; selectedDoc: boolean }): JSX.Element {
   // The part scene's viewId IS the document id; the scene URL's ?v= is the
   // document version, so the feature tree refetches exactly when the
   // document changes (any modeling op, cad_sketch_edit included).
@@ -676,13 +657,12 @@ function PartTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
   // meta points at a different document than the session's binding (doc
   // switch, cold start), the bound document wins.
   const bound = useActiveDoc()
-  const followBound = bound !== null && bound.sceneUrl !== undefined && (meta === null || bound.id !== meta.viewId)
+  const followBound = !selectedDoc && bound !== null && bound.sceneUrl !== undefined && (meta === null || bound.id !== meta.viewId)
   const docId = followBound ? bound.id : meta?.viewId ?? null
   const sceneBase = followBound ? bound.sceneUrl : meta?.sceneUrl
   const polledVersion = useDocVersion(docId)
   const liveUrl = useMemo(() => withDocVersion(sceneBase, polledVersion), [sceneBase, polledVersion])
   const live = useScene(liveUrl)
-  const previewScene = useScene(preview?.sceneUrl)
   const version = useMemo(() => sceneVersion(liveUrl), [liveUrl])
   const { tree } = useFeatureTree(docId, version)
   const [treeOpen, setTreeOpen] = useState(true)
@@ -699,23 +679,6 @@ function PartTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
     setHidden(new Set())
   }, [docId])
 
-  useEffect(() => {
-    if (liveUrl !== undefined && previewSnapshot !== null) setPreviewDoc(null)
-  }, [liveUrl])
-
-  if (preview !== null) {
-    return (
-      <div style={panelStyles.sceneFill}>
-        <div style={panelStyles.previewBar}>
-          <span style={panelStyles.previewLabel}>预览: {preview.name}</span>
-          <button type="button" style={panelStyles.previewBack} onClick={() => { setPreviewDoc(null) }}>
-            返回跟踪
-          </button>
-        </div>
-        <Viewport scene={previewScene.scene} error={previewScene.error} fill />
-      </div>
-    )
-  }
   if (meta === null && !followBound) return <EmptyPartStudio />
   return (
     <div style={panelStyles.assemblyStage}>
@@ -761,16 +724,25 @@ function PartTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
 /** 装配体: the composed, per-instance colored scene with the assembly tree
  *  (PARTS + CONSTRAINTS) floating over it. Clicking a part row highlights its
  *  solid; the row's eye toggles its visibility. */
-function AssemblyTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
+function AssemblyTabBody({ meta, exampleId, initial }: {
+  meta: CadViewMeta | null; exampleId?: string; initial?: SpaceDoc['ansatzDrive']
+}): JSX.Element {
   // The assembly viewId is `asm-<docId>`; the scene URL's ?v= is the document
   // version, so the tree refetches exactly when the assembly changes.
   const docId = meta !== null && meta.viewId.startsWith('asm-') ? meta.viewId.slice(4) : null
   const polledVersion = useDocVersion(docId)
-  const liveUrl = useMemo(() => withDocVersion(meta?.sceneUrl, polledVersion), [meta?.sceneUrl, polledVersion])
-  const { scene, error } = useScene(liveUrl)
+  const catalog = useAnsatzCatalog(!!exampleId, true)
+  const [lastDrive, setLastDrive] = useState(() => {
+    const latest = docId && exampleId ? latestSpaceDoc(docId) : undefined
+    return latest && latest.opCount >= sceneVersion(meta?.sceneUrl) ? latest : undefined
+  })
+  const [motion, setMotion] = useState<DrivePose | null>(null)
+  const liveUrl = withDocVersion(meta?.sceneUrl, Math.max(polledVersion ?? 0, lastDrive?.opCount ?? 0))
+  const { scene, error, loadedUrl } = useScene(liveUrl)
+  const loadedVersion = sceneVersion(loadedUrl)
   const version = useMemo(() => sceneVersion(liveUrl), [liveUrl])
   const { tree } = useAssemblyTree(docId, version)
-  const [treeOpen, setTreeOpen] = useState(true)
+  const [treeOpen, setTreeOpen] = useState(!exampleId)
   /** The highlighted part's mesh name (tree ↔ viewport selection). */
   const [selected, setSelected] = useState<string | null>(null)
   /** Part names hidden via the tree's eye toggles. */
@@ -794,9 +766,11 @@ function AssemblyTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
     )
   }
   return (
+    <>
     <div style={panelStyles.assemblyStage}>
       <div style={panelStyles.sceneFill}>
-        <Viewport scene={scene} error={error} fill highlight={selected} hidden={hiddenList} />
+        <Viewport scene={scene} error={error} fill highlight={selected} hidden={hiddenList}
+          motion={motion?.opCount === loadedVersion ? motion : null} />
       </div>
       {treeOpen ? (
         <div style={panelStyles.treeFloat}>
@@ -828,6 +802,25 @@ function AssemblyTabBody({ meta }: { meta: CadViewMeta | null }): JSX.Element {
         </button>
       )}
     </div>
+    {exampleId && docId && (
+      <div style={panelStyles.drive}>
+        <style>{ansatzStyles}</style>
+        <AnsatzDrive
+          catalog={catalog}
+          exampleId={exampleId}
+          docId={docId}
+          initial={lastDrive?.ansatzDrive ?? initial}
+          version={loadedVersion === version ? loadedVersion : 0}
+          onPose={setMotion}
+          onDrive={async (drive, target, expectedVersion) => {
+            const result = await postExample<{ doc: SpaceDoc } & DriveResult>('drive', { id: docId, drive, target, expectedVersion })
+            setLastDrive(result.doc)
+            return result
+          }}
+        />
+      </div>
+    )}
+    </>
   )
 }
 
@@ -864,12 +857,13 @@ function EmptyTabState({ icon, title, hint }: { icon: JSX.Element; title: string
 // ── pieces ───────────────────────────────────────────────────────────────────
 
 function statsLine(meta: CadViewMeta): string {
+  if (!meta.stats) return ''
   const parts: string[] = []
   if (meta.kind === '3d') {
     const unit = meta.doc === 'assembly' ? ' 实例' : ' 体'
     if (meta.stats.meshes !== undefined) parts.push(`${meta.stats.meshes}${unit}`)
-    if (meta.stats.triangles !== undefined) parts.push(`${meta.stats.triangles.toLocaleString()} 三角面`)
-  } else if (meta.stats.entities !== undefined) {
+    if (typeof meta.stats.triangles === 'number') parts.push(`${meta.stats.triangles.toLocaleString()} 三角面`)
+  } else if (typeof meta.stats.entities === 'number') {
     parts.push(`${meta.stats.entities.toLocaleString()} 实体`)
   }
   return parts.join(' · ')
@@ -1010,6 +1004,9 @@ const panelStyles: Record<string, React.CSSProperties> = {
     left: 12,
     zIndex: 20,
     minWidth: 230,
+    maxHeight: 'min(60vh, 520px)',
+    maxWidth: 'calc(100% - 24px)',
+    overflowY: 'auto',
     padding: 5,
     background: 'var(--dsw-alias-bg-base, #fff)',
     border: '1px solid var(--dsw-alias-border-l1, #e2e5ea)',
@@ -1251,6 +1248,13 @@ const panelStyles: Record<string, React.CSSProperties> = {
     display: 'flex',
     flexDirection: 'column',
   },
+  drive: {
+    flex: '0 1 auto',
+    maxHeight: '46%',
+    overflowY: 'auto',
+    paddingBottom: 12,
+    borderTop: '1px solid var(--dsw-alias-border-l1, #eceff3)',
+  },
   sceneFill: {
     flex: '1 1 auto',
     minHeight: 0,
@@ -1277,7 +1281,8 @@ const panelStyles: Record<string, React.CSSProperties> = {
   },
   treeRail: {
     position: 'absolute',
-    top: 8,
+    top: '50%',
+    transform: 'translateY(-50%)',
     left: 8,
     zIndex: 6,
     width: 22,

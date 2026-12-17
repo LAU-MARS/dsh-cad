@@ -16,13 +16,18 @@ import type { CadCardProps } from './card.js'
 import { CadCallRow } from './card.js'
 import { mountCadPanel } from './pane.js'
 import type { SessionsLike } from './sidepanel.js'
-import { CAD_SPACE_PANEL_ID, CadSpaceGlyph, CadSpacePage, refreshSpaceSnapshot } from './cad-space.js'
+import { CAD_SPACE_PANEL_ID, CadSpaceGlyph, CadSpacePage, refreshSpaceSnapshot, spaceWorkspaceRoot } from './cad-space.js'
+import type { CadSpacePageProps } from './cad-space.js'
+import { configureCadPane } from './open-cad-pane.js'
 
 export const inject = ['slots']
 
 interface SlotsService {
-  inject(slot: string, register: () => unknown): unknown
-  register(options: { name: string; key?: string; id?: string; label?: string; priority?: number }, component: (props: never) => JSX.Element): unknown
+  inject(slot: string, register: () => unknown): () => void
+  register(options: {
+    name: string; key?: string; id?: string; label?: string | (() => string)
+    priority?: number; locale?: string; order?: number
+  }, component: (props: never) => JSX.Element): unknown
 }
 
 interface ClientContext {
@@ -54,6 +59,8 @@ const CAD_TOOL_KEYS = [
   'cad_assembly_insert',
   'cad_assembly_move',
   'cad_assembly_remove',
+  'cad_ansatz_import',
+  'cad_ansatz_drive',
   'cad_doc_open',
   'cad_constraint',
   'cad_solve',
@@ -95,6 +102,7 @@ export function apply(ctx: ClientContext): void {
   // latest-CAD memory. Direct `ctx.sessions` access would throw — the
   // property requires declaring an inject.)
   const sessions = ctx.get?.('sessions') as SessionsLike | undefined
+  configureCadPane(ctx, spaceWorkspaceRoot)
   mountCadPanel(ctx, sessions)
 
   // The CAD 空间 (workspace drive): a host-global left-sidebar panel entry
@@ -116,7 +124,7 @@ export function apply(ctx: ClientContext): void {
         function CadSpaceMain(props: Record<string, unknown>): JSX.Element {
           return (
             <CadSpacePage
-              ctx={{ get: ctx.get }}
+              ctx={ctx}
               useSessions={typeof props.useSessions === 'function'
                 ? props.useSessions as CadSpacePageProps['useSessions']
                 : undefined}

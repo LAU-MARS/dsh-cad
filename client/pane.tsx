@@ -24,11 +24,11 @@ import React from 'react'
 import type { JSX } from 'react'
 import { makeCadPaneBody } from './sidepanel.js'
 import type { SessionsLike } from './sidepanel.js'
+import { CAD_TAB_KIND, paneGeneration } from './open-cad-pane.js'
+import type { Rightbar } from './open-cad-pane.js'
 
 /** The tab type's registry identity AND the keyed seat key (the id is what the seat dispatches on). */
 const CAD_TAB_ID = 'dsh-cad'
-/** The kind openTab() / session layouts record. */
-const CAD_TAB_KIND = 'cad'
 
 /** Retry cadence for the sidebarRightTabs lookup: ~1.6s window, sub-second engagement on modern hosts. */
 const SERVICE_RETRY_DELAYS_MS = [100, 300, 600, 1200]
@@ -58,15 +58,13 @@ export interface PaneTabRegistryLike {
 
 /** The plugin context surface the mounting reads (timer/effect are whitelisted verbs; optional for old hosts). */
 export interface PaneClientContext {
-  slots: { inject(slot: string, register: () => unknown): unknown }
+  slots: {
+    inject(slot: string, register: () => unknown): () => void
+    register(options: { name: string; key?: string }, body: (props: never) => JSX.Element): unknown
+  }
   get?: (name: string) => unknown
   effect?: (fn: () => () => void, label?: string) => () => void
   setTimeout?: (fn: () => void, ms: number) => unknown
-}
-
-/** The `sidebarRight` controller slice auto-open needs (openTab throws until a session surface is mounted). */
-interface PaneControllerLike {
-  openTab(kind: string, options?: Record<string, unknown>): void
 }
 
 /** The `uiSession` service slice: an observable of the current session (what sidebar-right itself watches). */
@@ -123,7 +121,7 @@ function tryRegisterCadPane(ctx: PaneClientContext, sessions: SessionsLike | und
   const effect = ctx.effect ?? ((fn: () => () => void) => fn())
   const disposers: Array<() => void> = []
   const track = (dispose: unknown): void => {
-    if (typeof dispose === 'function') disposers.push(dispose)
+    if (typeof dispose === 'function') disposers.push(() => dispose())
   }
   try {
     track(tabs.register({
@@ -157,33 +155,6 @@ function tryRegisterCadPane(ctx: PaneClientContext, sessions: SessionsLike | und
 }
 
 /**
- * Steer the rightbar presentation by replaying the host's own chrome button
- * (collapse: the strip button inside [data-sidebar-right-panel]; expand: the
- * banner's open button). The `layout` service an undeclared plugin gets via
- * the optional lookup is a detached facade — closeRightbar/openRightbar there
- * are verified no-ops live — while the chrome button goes through the host's
- * real handler. Matched across locales, best-effort: a host markup change
- * just leaves the host's own default presentation standing.
- */
-function steerRightbar(shown: boolean, delayMs: number): void {
-  const press = (): void => {
-    try {
-      const scope: Document | Element | null = shown
-        ? document
-        : document.querySelector('[data-sidebar-right-panel]')
-      if (scope === null) return
-      const pattern = shown
-        ? /(打开|展开|open|show|expand).*(右侧边栏|right|sidebar)/i
-        : /(收起|折叠|collapse|hide).*(右侧边栏|right|sidebar)/i
-      const button = Array.from(scope.querySelectorAll('button'))
-        .find((candidate) => pattern.test(candidate.getAttribute('aria-label') ?? ''))
-      if (button instanceof HTMLElement) button.click()
-    } catch { /* best-effort; the host's default presentation stands */ }
-  }
-  setTimeout(press, delayMs)
-}
-
-/**
  * Auto-open the CAD tab whenever a session becomes current. The pane system
  * starts every session with an empty rightbar — without this a fresh install
  * shows no display area at all and the + menu is the only (undiscoverable)
@@ -210,20 +181,24 @@ function watchSessionsAndAutoOpen(ctx: PaneClientContext): void {
   const attempt = (reveal: boolean, index: number): void => {
     if (index === 0) generation.current += 1
     const generationAtStart = generation.current
-    const controller = ctx.get?.('sidebarRight') as PaneControllerLike | undefined
+    const before = paneGeneration()
+    const controller = ctx.get?.('sidebarRight') as Rightbar | undefined
     if (controller != null && typeof controller.openTab === 'function') {
       try {
-        controller.openTab(CAD_TAB_KIND)
-        // Boot: wait out the host's post-placement presentation reactions
-        // before collapsing; transitions: nudge the bar open only if it is
-        // currently collapsed (the expand button is absent when shown).
-        steerRightbar(reveal, reveal ? 150 : 900)
+        // Re-opening a selected page without params clears its navigation.
+        if (controller.active?.()?.kind !== CAD_TAB_KIND) controller.openTab(CAD_TAB_KIND)
+        const session = controller.mounted?.getSnapshot()
+        setTimeout(() => {
+          if (before !== paneGeneration() || generationAtStart !== generation.current ||
+              controller.mounted?.getSnapshot() !== session || controller.active?.()?.kind !== CAD_TAB_KIND) return
+          if (controller.isExpanded?.() === !reveal) controller.toggleExpanded?.()
+        }, reveal ? 150 : 900)
         return
       } catch { /* session surface not mounted yet — retry */ }
     }
     if (index >= AUTO_OPEN_DELAYS_MS.length) return
     const retry = (): void => {
-      if (generationAtStart !== generation.current) return
+      if (generationAtStart !== generation.current || before !== paneGeneration()) return
       attempt(reveal, index + 1)
     }
     try {
