@@ -9,6 +9,9 @@ export declare const DOCS_ROUTE_PATH = "/dsh-cad/docs";
 export declare const DOCS_DELETE_ROUTE_PATH = "/dsh-cad/docs/delete";
 export declare const ASSEMBLY_ROUTE_PATH = "/dsh-cad/asm";
 export declare const FEATURE_TREE_ROUTE_PATH = "/dsh-cad/tree";
+export declare const UI_CONFIG_ROUTE_PATH = "/dsh-cad/ui-config";
+/** Whether the client half may auto-open the rightbar CAD pane. */
+export type AutoOpenMode = 'session' | 'never';
 /** The built-in demo examples (packaged as lib/demo-<part>.brep). */
 export declare const DEMO_PARTS: readonly ["bracket", "flange", "shaft"];
 export type DemoPart = (typeof DEMO_PARTS)[number];
@@ -16,6 +19,15 @@ export type DemoPart = (typeof DEMO_PARTS)[number];
 export declare function registerSceneRoute(server: {
     register: (route: SceneRoute) => () => void;
 }, store: SceneStore): () => void;
+/**
+ * Client-half configuration: the client plugin registers its tabs before the
+ * host row's config reaches it, so the policy travels over a same-origin route.
+ * `never` (the default) leaves the CAD tab in the "+" menu only; `session`
+ * restores the legacy open-and-expand on every session switch.
+ */
+export declare function registerUiConfigRoute(server: {
+    register: (route: SceneRoute) => () => void;
+}, autoOpen: AutoOpenMode): () => void;
 interface SceneRoute {
     kind: 'prefix' | 'exact';
     path: string;

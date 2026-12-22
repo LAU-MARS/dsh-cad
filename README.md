@@ -75,6 +75,17 @@ dsh plugin --profile web add dsh-cad
 
 The installer applies the bundled `cordis.patch.yml` (declared in the `dsh.bundle` manifest) automatically, so there is nothing to configure by hand.
 
+### Rightbar auto-open
+
+The CAD pane is manual by default: its tab lives in the rightbar's `+` menu (and the CAD space document actions), and never pops open on its own. To restore the legacy expand-on-every-session-switch behaviour, set `autoOpen: 'session'` on the plugin row:
+
+```yaml
+- id: dsh-cad
+  name: dsh-cad
+  config:
+    autoOpen: session   # 'never' (default) | 'session'
+```
+
 ### Version requirements
 
 - **Node.js** and **dsh CLI** (`@deepseek-ai/dsh`): minimum versions live in
