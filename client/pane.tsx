@@ -226,6 +226,25 @@ function watchSessionsAndAutoOpen(ctx: PaneClientContext): void {
   attempt(false, 0)
 }
 
+/** Read the host row's auto-open policy; fail closed to manual (never). */
+async function fetchAutoOpenMode(): Promise<'session' | 'never'> {
+  try {
+    const response = await fetch('/dsh-cad/ui-config', { headers: { accept: 'application/json' } })
+    if (!response.ok) return 'never'
+    const payload = await response.json() as { autoOpen?: unknown }
+    return payload.autoOpen === 'session' ? 'session' : 'never'
+  } catch {
+    return 'never'
+  }
+}
+
+/** Opt-in legacy watcher: only when the host row explicitly sets autoOpen: 'session'. */
+function watchAutoOpenWhenConfigured(ctx: PaneClientContext): void {
+  void fetchAutoOpenMode().then((mode) => {
+    if (mode === 'session') watchSessionsAndAutoOpen(ctx)
+  })
+}
+
 /**
  * Mount the CAD panel: the rightbar pane once `sidebarRightTabs` shows up
  * (retried over the first ~1.6s — this plugin activates before the
@@ -235,12 +254,12 @@ function watchSessionsAndAutoOpen(ctx: PaneClientContext): void {
  */
 export function mountCadPanel(ctx: PaneClientContext, sessions: SessionsLike | undefined): void {
   if (tryRegisterCadPane(ctx, sessions)) {
-    watchSessionsAndAutoOpen(ctx)
+    watchAutoOpenWhenConfigured(ctx)
     return
   }
   const attempt = (index: number): void => {
     if (tryRegisterCadPane(ctx, sessions)) {
-      watchSessionsAndAutoOpen(ctx)
+      watchAutoOpenWhenConfigured(ctx)
       return
     }
     if (index >= SERVICE_RETRY_DELAYS_MS.length) return
