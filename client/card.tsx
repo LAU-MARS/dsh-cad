@@ -144,7 +144,12 @@ const rowStyles: Record<string, React.CSSProperties> = {
     border: '1px solid var(--dsw-alias-border-l1, #d7dbe0)',
     borderRadius: 8,
     maxWidth: 720,
-    background: 'var(--dsw-alias-bg-subtle, #f7f8fa)',
+    // `--dsw-alias-bg-subtle` is not defined by DSH's theme tokens (0.3.x),
+    // so the old literal fallback painted a near-white bar in dark themes.
+    // `bg-layer-1` is a real host surface token and is also rewritten by
+    // wallpaper/glass themes; pair it with the matching primary label color.
+    background: 'var(--dsw-alias-bg-layer-1, transparent)',
+    color: 'var(--dsw-alias-label-primary, currentColor)',
   },
   title: { fontWeight: 600, fontSize: 12.5 },
   stats: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary, #6b7280)' },
