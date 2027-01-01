@@ -71,6 +71,17 @@ dsh plugin --profile web add dsh-cad
 
 安装器会通过 `dsh.bundle` 清单自动应用包内自带的 `cordis.patch.yml`，无需手工改任何配置。
 
+### 右栏自动展开
+
+CAD 面板默认改为**手动打开**：页签只保留在右栏的「+」菜单（以及 CAD 空间文档操作）里，不再在会话切换时自己弹出。如需恢复旧版「每次切换会话都展开」的行为，在插件行上设置 `autoOpen: 'session'`：
+
+```yaml
+- id: dsh-cad
+  name: dsh-cad
+  config:
+    autoOpen: session   # 'never'（默认） | 'session'
+```
+
 ### 版本要求
 
 - **Node.js** 与 **dsh CLI**（`@deepseek-ai/dsh`）的最低版本以顶部徽章和

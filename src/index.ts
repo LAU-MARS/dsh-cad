@@ -11,7 +11,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { SceneStore } from './store.js'
 import { BinarySceneStore } from './modeling/bin-store.js'
 import { DocumentRegistry } from './modeling/registry.js'
-import { registerSceneRoute, registerBinRoute, registerDemoRoute, registerDocsRoute, registerDocsDeleteRoute, registerAssemblyRoute, registerFeatureTreeRoute } from './routes.js'
+import { registerSceneRoute, registerBinRoute, registerDemoRoute, registerDocsRoute, registerDocsDeleteRoute, registerAssemblyRoute, registerFeatureTreeRoute, registerUiConfigRoute } from './routes.js'
+import type { AutoOpenMode } from './routes.js'
 import { registerSpaceRoutes } from './space-routes.js'
 import type { SceneRoute } from './routes.js'
 import { createCadViewTool } from './tools/cad-view.js'
@@ -31,10 +32,13 @@ export const inject = ['tools']
 export interface Config {
   /** Directory the scene spill store uses; defaults to the workspace root. */
   root?: string
+  /** Rightbar CAD pane auto-open policy: `never` (default) keeps the tab manual; `session` restores the legacy every-session-switch open. */
+  autoOpen?: AutoOpenMode
 }
 
 export function apply(ctx: Context, config: Config = {}): void {
   const root = config.root ?? process.cwd()
+  const autoOpen: AutoOpenMode = config.autoOpen === 'session' ? 'session' : 'never'
   const store = new SceneStore(root)
   const binStore = new BinarySceneStore(root)
   const registry = new DocumentRegistry(process.cwd())
@@ -64,6 +68,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       pending.push(registerDocsDeleteRoute(server, registry))
       pending.push(registerAssemblyRoute(server, registry))
       pending.push(registerFeatureTreeRoute(server, registry))
+      pending.push(registerUiConfigRoute(server, autoOpen))
       pending.push(registerSpaceRoutes({
         server,
         registry,

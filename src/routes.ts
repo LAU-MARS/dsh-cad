@@ -25,6 +25,10 @@ export const DOCS_ROUTE_PATH = '/dsh-cad/docs'
 export const DOCS_DELETE_ROUTE_PATH = '/dsh-cad/docs/delete'
 export const ASSEMBLY_ROUTE_PATH = '/dsh-cad/asm'
 export const FEATURE_TREE_ROUTE_PATH = '/dsh-cad/tree'
+export const UI_CONFIG_ROUTE_PATH = '/dsh-cad/ui-config'
+
+/** Whether the client half may auto-open the rightbar CAD pane. */
+export type AutoOpenMode = 'session' | 'never'
 
 /** The built-in demo examples (packaged as lib/demo-<part>.brep). */
 export const DEMO_PARTS = ['bracket', 'flange', 'shaft'] as const
@@ -63,6 +67,37 @@ export function registerSceneRoute(server: { register: (route: SceneRoute) => ()
         'content-length': body.length,
         'cache-control': 'private, max-age=31536000, immutable',
         etag,
+      })
+      res.end(body)
+    },
+  })
+}
+
+
+/**
+ * Client-half configuration: the client plugin registers its tabs before the
+ * host row's config reaches it, so the policy travels over a same-origin route.
+ * `never` (the default) leaves the CAD tab in the "+" menu only; `session`
+ * restores the legacy open-and-expand on every session switch.
+ */
+export function registerUiConfigRoute(
+  server: { register: (route: SceneRoute) => () => void },
+  autoOpen: AutoOpenMode,
+): () => void {
+  return server.register({
+    kind: 'exact',
+    path: UI_CONFIG_ROUTE_PATH,
+    handler: (req: IncomingMessage, res: ServerResponse) => {
+      if (req.method !== 'GET') {
+        res.writeHead(405, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'method not allowed' }))
+        return
+      }
+      const body = Buffer.from(JSON.stringify({ autoOpen }))
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-length': body.length,
+        'cache-control': 'no-store',
       })
       res.end(body)
     },
